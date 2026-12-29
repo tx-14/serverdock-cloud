@@ -39,7 +39,7 @@ test("api requires token", async () => {
 test("register local session, list, get, resume, heartbeat, disconnect, delete", async () => {
   const reg = await call("POST", "/api/v1/sessions/register", {
     token: TOKEN,
-    body: { clientId: "desktop-1", serverAddress: "play.example.net", serverName: "Example", origin: "local", status: "parked" },
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", serverName: "Example", origin: "local", status: "local_connected" },
   });
   assert.equal(reg.status, 201);
   const id = reg.json.id;
@@ -101,4 +101,91 @@ test("worker-origin session registers like local", async () => {
   });
   assert.equal(reg.status, 201);
   assert.equal(reg.json.origin, "worker");
+});
+
+test("handoff protocol: start -> worker_ready -> verify -> complete", async () => {
+  // Register a local session
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", serverName: "Example", origin: "local", status: "local_connected" },
+  });
+  assert.equal(reg.status, 201);
+  const id = reg.json.id;
+
+  // Local client starts handoff
+  const start = await call("POST", `/api/v1/sessions/${id}/handoff/start`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1", playerState: { x: 100, y: 64, z: 200, health: 20, inventory: [] } }
+  });
+  assert.equal(start.status, 200);
+  assert.equal(start.json.status, "handoff_preparing");
+  assert.ok(start.json.handoffStartedAt);
+  assert.deepEqual(start.json.playerState, { x: 100, y: 64, z: 200, health: 20, inventory: [] });
+
+  // Worker signals ready
+  const workerReady = await call("POST", `/api/v1/sessions/${id}/handoff/worker_ready`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1" }
+  });
+  assert.equal(workerReady.status, 200);
+  assert.equal(workerReady.json.status, "remote_established");
+  assert.ok(workerReady.json.workerConnectedAt);
+
+  // Worker verifies player online
+  const verify = await call("POST", `/api/v1/sessions/${id}/handoff/verify`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1" }
+  });
+  assert.equal(verify.status, 200);
+  assert.equal(verify.json.status, "remote_verified");
+  assert.ok(verify.json.verifiedAt);
+
+  // Local client completes handoff
+  const complete = await call("POST", `/api/v1/sessions/${id}/handoff/complete`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1" }
+  });
+  assert.equal(complete.status, 200);
+  assert.equal(complete.json.status, "local_disconnected");
+});
+
+test("handoff fail endpoint", async () => {
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", origin: "local" },
+  });
+  const id = reg.json.id;
+
+  const fail = await call("POST", `/api/v1/sessions/${id}/handoff/fail`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1", error: "worker authentication failed" }
+  });
+  assert.equal(fail.status, 200);
+  assert.equal(fail.json.status, "handoff_failed");
+  assert.equal(fail.json.lastError, "worker authentication failed");
+});
+
+test("worker pending handoff polling", async () => {
+  // No pending handoff initially
+  const none = await call("GET", "/api/v1/sessions/worker/pending?serverAddress=play.example.net", { token: TOKEN });
+  assert.equal(none.status, 200);
+  assert.equal(none.json.pending, false);
+
+  // Create session and start handoff
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", origin: "local" },
+  });
+  const id = reg.json.id;
+  await call("POST", `/api/v1/sessions/${id}/handoff/start`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1" }
+  });
+
+  // Worker polls and finds pending
+  const pending = await call("GET", "/api/v1/sessions/worker/pending?serverAddress=play.example.net", { token: TOKEN });
+  assert.equal(pending.status, 200);
+  assert.equal(pending.json.pending, true);
+  assert.equal(pending.json.session.id, id);
+  assert.equal(pending.json.session.serverAddress, "play.example.net");
 });
