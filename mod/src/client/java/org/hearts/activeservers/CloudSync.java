@@ -72,26 +72,38 @@ public final class CloudSync {
                     "serverName", session.server.name,
                     "origin", "local",
                     "status", "parked");
-            send("POST", "/api/v1/sessions/register", body);
-            STATUS.put(session.id, "parked (local)");
+            try {
+                send("POST", "/api/v1/sessions/register", body);
+                STATUS.put(session.id, "parked (local)");
+            } catch (IOException | InterruptedException ex) {
+                ActiveServers.LOGGER.warn("ServerDock Cloud register failed: {}", ex.getMessage());
+            }
         });
     }
 
     public static void onResumed(Sessions.Session session) {
         enqueue(() -> {
             if (!enabled()) return;
-            send("POST", "/api/v1/sessions/" + session.id + "/heartbeat",
-                    jsonObject("clientId", clientId(), "status", "resumed_local"));
-            STATUS.put(session.id, "resumed (local)");
+            try {
+                send("POST", "/api/v1/sessions/" + session.id + "/heartbeat",
+                        jsonObject("clientId", clientId(), "status", "resumed_local"));
+                STATUS.put(session.id, "resumed (local)");
+            } catch (IOException | InterruptedException ex) {
+                ActiveServers.LOGGER.warn("ServerDock Cloud resume failed: {}", ex.getMessage());
+            }
         });
     }
 
     public static void onEnded(Sessions.Session session) {
         enqueue(() -> {
             if (!enabled()) return;
-            send("POST", "/api/v1/sessions/" + session.id + "/heartbeat",
-                    jsonObject("clientId", clientId(), "status", "disconnected"));
-            STATUS.put(session.id, "disconnected");
+            try {
+                send("POST", "/api/v1/sessions/" + session.id + "/heartbeat",
+                        jsonObject("clientId", clientId(), "status", "disconnected"));
+                STATUS.put(session.id, "disconnected");
+            } catch (IOException | InterruptedException ex) {
+                ActiveServers.LOGGER.warn("ServerDock Cloud ended failed: {}", ex.getMessage());
+            }
         });
     }
 
@@ -99,7 +111,11 @@ public final class CloudSync {
         enqueue(() -> {
             STATUS.remove(session.id);
             if (!enabled()) return;
-            send("DELETE", "/api/v1/sessions/" + session.id + "?clientId=" + clientId(), null);
+            try {
+                send("DELETE", "/api/v1/sessions/" + session.id + "?clientId=" + clientId(), null);
+            } catch (IOException | InterruptedException ex) {
+                ActiveServers.LOGGER.warn("ServerDock Cloud remove failed: {}", ex.getMessage());
+            }
         });
     }
 
@@ -107,8 +123,12 @@ public final class CloudSync {
         enqueue(() -> {
             if (!enabled()) return;
             for (Sessions.Session s : parked) {
-                send("POST", "/api/v1/sessions/" + s.id + "/heartbeat",
-                        jsonObject("clientId", clientId(), "status", "disconnected"));
+                try {
+                    send("POST", "/api/v1/sessions/" + s.id + "/heartbeat",
+                            jsonObject("clientId", clientId(), "status", "disconnected"));
+                } catch (IOException | InterruptedException ex) {
+                    ActiveServers.LOGGER.warn("ServerDock Cloud shutdown failed: {}", ex.getMessage());
+                }
             }
         });
     }
@@ -123,9 +143,13 @@ public final class CloudSync {
         enqueue(() -> {
             for (Sessions.Session s : snapshot) {
                 if (s.connected()) {
-                    send("POST", "/api/v1/sessions/" + s.id + "/heartbeat",
-                            jsonObject("clientId", clientId(), "status", "parked"));
-                    STATUS.put(s.id, "parked (local)");
+                    try {
+                        send("POST", "/api/v1/sessions/" + s.id + "/heartbeat",
+                                jsonObject("clientId", clientId(), "status", "parked"));
+                        STATUS.put(s.id, "parked (local)");
+                    } catch (IOException | InterruptedException ex) {
+                        ActiveServers.LOGGER.warn("ServerDock Cloud heartbeat failed: {}", ex.getMessage());
+                    }
                 }
             }
         });

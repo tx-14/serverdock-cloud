@@ -15,7 +15,7 @@ public abstract class SoundMixin {
     @Inject(method={"play"}, at={@At(value="HEAD")}, cancellable=true)
     private void activeServers$silent(CallbackInfoReturnable<SoundSystem.PlayResult> ci) {
         if (Sessions.background()) {
-            ci.setReturnValue((Object)SoundSystem.PlayResult.field_60956);
+            ci.setReturnValue(SoundSystem.PlayResult.NOT_STARTED);
         }
     }
 

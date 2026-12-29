@@ -11,7 +11,7 @@ public final class MenuLayout {
         Box multiplayer = rows.get(multiplayerIndex);
         Box dock = new Box(multiplayer.x, multiplayer.y + multiplayer.height + 4, multiplayer.width, 20);
         boolean occupied = rows.stream().anyMatch(row -> row.intersects(dock));
-        List positioned = rows.stream().map(row -> occupied && row.y >= multiplayer.y + multiplayer.height ? row.move(24) : row).toList();
+        List<Box> positioned = rows.stream().map(row -> occupied && row.y >= multiplayer.y + multiplayer.height ? row.move(24) : row).toList();
         int bottom = Math.max(dock.y + dock.height, positioned.stream().mapToInt(row -> row.y + row.height).max().orElse(0));
         int lift = Math.max(0, bottom - (screenHeight - 24));
         return new Placement(positioned.stream().map(row -> row.move(-lift)).toList(), dock.move(-lift));

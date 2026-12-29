@@ -12,7 +12,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class PlayNetworkMixin {
     @Inject(method={"onEnterReconfiguration"}, at={@At(value="HEAD")}, cancellable=true)
     private void activeServers$reconfigure(CallbackInfo ci) {
-        ClientPlayNetworkHandler handler = (ClientPlayNetworkHandler)this;
+        ClientPlayNetworkHandler handler = (ClientPlayNetworkHandler)(Object)this;
         if (Sessions.parked(handler.getConnection())) {
             Sessions.unsupported(handler.getConnection(), "Server requested configuration changes. Reconnect normally to continue.");
             ci.cancel();
@@ -21,7 +21,7 @@ public abstract class PlayNetworkMixin {
 
     @Inject(method={"onDebugSample", "onGameTestHighlightPos"}, at={@At(value="HEAD")}, cancellable=true)
     private void activeServers$debug(CallbackInfo ci) {
-        if (Sessions.parked(((ClientPlayNetworkHandler)this).getConnection())) {
+        if (Sessions.parked(((ClientPlayNetworkHandler)(Object)this).getConnection())) {
             ci.cancel();
         }
     }

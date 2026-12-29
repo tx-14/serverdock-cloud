@@ -353,7 +353,7 @@ public final class Sessions {
             MinecraftClient.getInstance().execute(() -> Sessions.ended(connection, info));
             return true;
         }
-        session.failure = info.comp_2853();
+        session.failure = info.reason();
         CloudSync.onEnded(session);
         PARKED.remove(connection);
         ResourcePacks.release(session.packs);

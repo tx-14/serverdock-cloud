@@ -37,7 +37,7 @@ extends Screen {
     private void activeServers$routeClick(Click click, boolean doubled, CallbackInfoReturnable<Boolean> cir) {
         this.activeServers$layoutPass.apply(this::activeServers$build);
         if (this.activeServers$sessionButton != null && this.activeServers$sessionButton.mouseClicked(click, doubled)) {
-            cir.setReturnValue((Object)true);
+            cir.setReturnValue(true);
         }
     }
 
@@ -54,22 +54,22 @@ extends Screen {
 
     @Unique
     private void activeServers$build() {
-        List panel;
+        List<ClickableWidget> panel;
         int index;
-        List widgets = this.children().stream().filter(ClickableWidget.class::isInstance).map(ClickableWidget.class::cast).toList();
-        ClickableWidget multiplayer = widgets.stream().filter(w -> w.getMessage().equals((Object)Text.translatable((String)"menu.multiplayer"))).findFirst().orElse(null);
+        List<ClickableWidget> widgets = this.children().stream().filter(ClickableWidget.class::isInstance).map(ClickableWidget.class::cast).toList();
+        ClickableWidget multiplayer = widgets.stream().filter(w -> w.getMessage().equals(Text.translatable((String)"menu.multiplayer"))).findFirst().orElse(null);
         if (multiplayer == null) {
             return;
         }
-        this.activeServers$sessionButton = (ButtonWidget)this.addDrawableChild((Element)ButtonWidget.builder((Text)Text.literal((String)"ServerDock"), b -> this.client.setScreen((Screen)new ActiveServersScreen(this))).dimensions(multiplayer.getX(), multiplayer.getY() + multiplayer.getHeight() + 4, multiplayer.getWidth(), 20).tooltip(Tooltip.of((Text)Text.literal((String)"Resume or disconnect your background server sessions"))).build());
+        this.activeServers$sessionButton = (ButtonWidget)this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"ServerDock"), b -> this.client.setScreen((Screen)new ActiveServersScreen(this))).dimensions(multiplayer.getX(), multiplayer.getY() + multiplayer.getHeight() + 4, multiplayer.getWidth(), 20).tooltip(Tooltip.of((Text)Text.literal((String)"Resume or disconnect your background server sessions"))).build());
         if (Sessions.hasParked()) {
             for (ClickableWidget widget : widgets) {
-                if (!widget.getMessage().equals((Object)Text.translatable((String)"menu.singleplayer"))) continue;
+                if (!widget.getMessage().equals(Text.translatable((String)"menu.singleplayer"))) continue;
                 widget.active = false;
                 widget.setTooltip(Tooltip.of((Text)Text.literal((String)"Disconnect background servers before opening a singleplayer world.")));
             }
         }
-        if ((index = (panel = widgets.stream().filter(w -> w != this.activeServers$sessionButton && w.visible && w.getY() >= multiplayer.getY() - 24 && w.getX() + w.getWidth() > multiplayer.getX() - 28 && w.getX() < multiplayer.getX() + multiplayer.getWidth() + 28 && !w.getMessage().equals((Object)Text.translatable((String)"title.credits"))).toList()).indexOf(multiplayer)) < 0) {
+        if ((index = (panel = widgets.stream().filter(w -> w != this.activeServers$sessionButton && w.visible && w.getY() >= multiplayer.getY() - 24 && w.getX() + w.getWidth() > multiplayer.getX() - 28 && w.getX() < multiplayer.getX() + multiplayer.getWidth() + 28 && !w.getMessage().equals(Text.translatable((String)"title.credits"))).toList()).indexOf(multiplayer)) < 0) {
             return;
         }
         MenuLayout.Placement layout = MenuLayout.place(this.height, index, panel.stream().map(w -> new MenuLayout.Box(w.getX(), w.getY(), w.getWidth(), w.getHeight())).toList());

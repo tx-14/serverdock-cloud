@@ -25,13 +25,13 @@ public abstract class ClientMixin {
     private void activeServers$sessionPacks(CallbackInfoReturnable<ServerResourcePackLoader> cir) {
         ServerResourcePackLoader packs = Sessions.backgroundPacks();
         if (packs != null) {
-            cir.setReturnValue((Object)packs);
+            cir.setReturnValue(packs);
         }
     }
 
     @Inject(method={"disconnect"}, at={@At(value="HEAD")}, cancellable=true)
     private void activeServers$park(Text reason, CallbackInfo ci) {
-        MinecraftClient client = (MinecraftClient)this;
+        MinecraftClient client = (MinecraftClient)(Object)this;
         if (client.currentScreen instanceof GameMenuScreen && !client.isInSingleplayer() && (InputUtil.isKeyPressed((Window)client.getWindow(), (int)340) || InputUtil.isKeyPressed((Window)client.getWindow(), (int)344))) {
             Sessions.park();
             ci.cancel();
@@ -53,7 +53,7 @@ public abstract class ClientMixin {
     @Inject(method={"isInSingleplayer", "isIntegratedServerRunning", "isPaused"}, at={@At(value="HEAD")}, cancellable=true)
     private void activeServers$remoteContext(CallbackInfoReturnable<Boolean> cir) {
         if (Sessions.background()) {
-            cir.setReturnValue((Object)false);
+            cir.setReturnValue(false);
         }
     }
 
@@ -79,7 +79,7 @@ public abstract class ClientMixin {
     @Inject(method={"setScreen"}, at={@At(value="HEAD")}, cancellable=true)
     private void activeServers$backgroundScreen(Screen screen, CallbackInfo ci) {
         if (Sessions.background()) {
-            ((MinecraftClient)this).currentScreen = screen;
+            ((MinecraftClient)(Object)this).currentScreen = screen;
             ci.cancel();
         }
     }
@@ -87,7 +87,7 @@ public abstract class ClientMixin {
     @Inject(method={"setScreenAndRender"}, at={@At(value="HEAD")}, cancellable=true)
     private void activeServers$backgroundRender(Screen screen, CallbackInfo ci) {
         if (Sessions.background()) {
-            ((MinecraftClient)this).currentScreen = screen;
+            ((MinecraftClient)(Object)this).currentScreen = screen;
             ci.cancel();
         }
     }

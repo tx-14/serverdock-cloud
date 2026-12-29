@@ -28,7 +28,7 @@ public abstract class PackLoaderMixin {
 
     @Inject(method={"reload"}, at={@At(value="HEAD")}, cancellable=true)
     private void serverdock$deferBackground(ReloadScheduler.ReloadContext context, CallbackInfo ci) {
-        if (ResourcePacks.defer((ServerResourcePackLoader)this, context)) {
+        if (ResourcePacks.defer((ServerResourcePackLoader)(Object)this, context)) {
             ci.cancel();
         }
     }

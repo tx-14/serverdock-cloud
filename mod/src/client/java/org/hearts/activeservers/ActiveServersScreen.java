@@ -42,39 +42,41 @@ extends MultiplayerScreen {
         for (Sessions.Session session : Sessions.list()) {
             ServerInfo copy = new ServerInfo(session.server.name, session.server.address, session.server.getServerType());
             copy.copyWithSettingsFrom(session.server);
-            copy.setStatus(ServerInfo.Status.field_47880);
+            copy.setStatus(ServerInfo.Status.INITIAL);
             this.memory.add(copy, false);
             this.rows.put(copy, session);
         }
-        this.serverListWidget = (MultiplayerServerListWidget)this.addDrawableChild((Element)new ActiveList(this, this.client, this.width, Math.max(40, this.height - 104), 38, this.memory));
-        this.resumeButton = (ButtonWidget)this.addDrawableChild((Element)ButtonWidget.builder((Text)Text.literal((String)"Resume"), b -> this.resumeSelected()).dimensions(this.width / 2 - 154, this.height - 56, 74, 20).build());
-        this.disconnectButton = (ButtonWidget)this.addDrawableChild((Element)ButtonWidget.builder((Text)Text.literal((String)"Disconnect"), b -> {
+        this.serverListWidget = (MultiplayerServerListWidget)this.addDrawableChild(new ActiveList(this, this.client, this.width, Math.max(40, this.height - 104), 38, this.memory));
+        this.resumeButton = (ButtonWidget)this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"Resume"), b -> this.resumeSelected()).dimensions(this.width / 2 - 154, this.height - 56, 74, 20).build());
+        this.disconnectButton = (ButtonWidget)this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"Disconnect"), b -> {
             Sessions.Session selected = this.selected();
             if (selected != null) {
                 Sessions.remove(selected);
                 this.client.setScreen((Screen)new ActiveServersScreen(this.parentScreen));
             }
         }).dimensions(this.width / 2 - 76, this.height - 56, 74, 20).build());
-        this.addDrawableChild((Element)ButtonWidget.builder((Text)Text.literal((String)"Settings"), b -> this.client.setScreen((Screen)new SettingsScreen((Screen)this))).dimensions(this.width / 2 + 2, this.height - 56, 74, 20).build());
-        this.addDrawableChild((Element)ButtonWidget.builder((Text)Text.literal((String)"Back"), b -> this.close()).dimensions(this.width / 2 + 80, this.height - 56, 74, 20).build());
+        this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"Settings"), b -> this.client.setScreen((Screen)new SettingsScreen((Screen)this))).dimensions(this.width / 2 + 2, this.height - 56, 74, 20).build());
+        this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"Back"), b -> this.close()).dimensions(this.width / 2 + 80, this.height - 56, 74, 20).build());
         this.lastRevision = Sessions.revision();
         this.updateButtonActivationStates();
     }
 
     private Sessions.Session selected() {
-        EntryListWidget.Entry class_3512;
-        if (this.serverListWidget != null && (class_3512 = this.serverListWidget.getSelectedOrNull()) instanceof MultiplayerServerListWidget.ServerEntry) {
-            MultiplayerServerListWidget.ServerEntry entry = (MultiplayerServerListWidget.ServerEntry)class_3512;
-            return this.rows.get(entry.getServer());
+        if (this.serverListWidget != null) {
+            MultiplayerServerListWidget.Entry selectedEntry = this.serverListWidget.getSelectedOrNull();
+            if (selectedEntry instanceof MultiplayerServerListWidget.ServerEntry) {
+                return this.rows.get(((MultiplayerServerListWidget.ServerEntry)selectedEntry).getServer());
+            }
         }
         return null;
     }
 
     private void resumeSelected() {
-        EntryListWidget.Entry class_3512 = this.serverListWidget.getSelectedOrNull();
-        if (class_3512 instanceof MultiplayerServerListWidget.ServerEntry) {
-            MultiplayerServerListWidget.ServerEntry entry = (MultiplayerServerListWidget.ServerEntry)class_3512;
-            this.connect(entry.getServer());
+        if (this.serverListWidget != null) {
+            MultiplayerServerListWidget.Entry selectedEntry = this.serverListWidget.getSelectedOrNull();
+            if (selectedEntry instanceof MultiplayerServerListWidget.ServerEntry) {
+                this.connect(((MultiplayerServerListWidget.ServerEntry)selectedEntry).getServer());
+            }
         }
     }
 
@@ -123,7 +125,7 @@ extends MultiplayerScreen {
     }
 
     public boolean keyPressed(KeyInput input) {
-        if (input.comp_4795() == 294) {
+        if (input.key() == 294) {
             this.client.setScreen((Screen)new ActiveServersScreen(this.parentScreen));
             return true;
         }
@@ -164,9 +166,12 @@ extends MultiplayerScreen {
 
         public void setServers(ServerList servers) {
             super.setServers(servers);
-            for (MultiplayerServerListWidget.Entry entry : List.copyOf((Collection)this.children())) {
+            for (MultiplayerServerListWidget.Entry entry : this.children().stream()
+                    .filter(e -> e instanceof MultiplayerServerListWidget.Entry)
+                    .map(e -> (MultiplayerServerListWidget.Entry)e)
+                    .toList()) {
                 if (entry instanceof MultiplayerServerListWidget.ServerEntry) continue;
-                this.removeEntry((EntryListWidget.Entry)entry);
+                this.removeEntry(entry);
             }
         }
     }

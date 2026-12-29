@@ -12,9 +12,9 @@ public final class SelectiveDrain {
 
     public static <T> int drain(Queue<T> queue, Predicate<T> eligible, Consumer<T> apply, int limit) {
         int count = 0;
-        Iterator iterator = queue.iterator();
+        Iterator<T> iterator = queue.iterator();
         while (iterator.hasNext() && count < limit) {
-            Object entry = iterator.next();
+            T entry = iterator.next();
             if (!eligible.test(entry)) continue;
             iterator.remove();
             ++count;

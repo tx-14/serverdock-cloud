@@ -98,7 +98,7 @@ public final class DockConfig {
             properties.setProperty("cloudClientId", clientId);
             StringWriter buffer = new StringWriter();
             properties.store(buffer, "ServerDock settings. cloudToken is a local secret - do not share this file.");
-            Files.writeString((Path)temporary, (CharSequence)buffer.toString(), (Charset)StandardCharsets.UTF_8, (OpenOption[])new OpenOption[0]);
+            Files.writeString((Path)temporary, buffer.toString(), StandardCharsets.UTF_8, (OpenOption[])new OpenOption[0]);
             try {
                 Files.move(temporary, this.path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException ex) {
