@@ -1,0 +1,14 @@
+{
+  "name": "serverdock-cloud-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ServerDock Cloud session registry backend (REST). No Minecraft protocol handling here.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test server.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

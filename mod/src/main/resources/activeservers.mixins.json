@@ -1,0 +1,33 @@
+{
+  "required": true,
+  "package": "org.hearts.activeservers.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "PackLoaderAccess",
+    "PackLoaderMixin",
+    "PackManagerAccess",
+    "PackEntryAccess",
+    "BatcherAccess",
+    "BatchEntryAccess",
+    "ClientAccess",
+    "ClientMixin",
+    "CommonNetworkMixin",
+    "ConnectMixin",
+    "GameRendererMixin",
+    "MapTextureMixin",
+    "MusicMixin",
+    "NarratorMixin",
+    "OptionsAccess",
+    "PacketBatchMixin",
+    "ParticleMixin",
+    "PauseMenuMixin",
+    "PlayNetworkMixin",
+    "SoundMixin",
+    "TitleMixin",
+    "ToastMixin",
+    "WorldRendererMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "activeservers",
+  "version": "${version}",
+  "name": "ServerDock",
+  "description": "Keep Minecraft server sessions connected in the background and switch back from a vanilla-style server list.",
+  "authors": [
+    "Love Studios"
+  ],
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "org.hearts.activeservers.ActiveServers"
+    ]
+  },
+  "mixins": [
+    "activeservers.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.18.2",
+    "minecraft": "1.21.11",
+    "java": ">=21"
+  }
+}
