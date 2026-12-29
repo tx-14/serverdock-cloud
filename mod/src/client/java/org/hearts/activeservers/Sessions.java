@@ -155,7 +155,6 @@ public final class Sessions {
         HISTORY.removeIf(old -> !old.connected() && Sessions.sameAddress(old.server.address, server.address));
         HISTORY.add(session);
         PARKED.put(session.connection, session);
-        CloudSync.onParked(session);
         ++revision;
         c.getSoundManager().stopAll();
         c.worldRenderer.setWorld(null);
@@ -218,7 +217,6 @@ public final class Sessions {
         ClientFrame frame = session.frame;
         PARKED.remove(session.connection);
         HISTORY.remove(session);
-        CloudSync.onResumed(session);
         ++revision;
         frame.install();
         c.currentScreen = null;
@@ -319,7 +317,6 @@ public final class Sessions {
                 Sessions.resume(requested);
             }
         }
-        CloudSync.tick();
     }
 
     public static void loadingTick() {
@@ -354,7 +351,6 @@ public final class Sessions {
             return true;
         }
         session.failure = info.reason();
-        CloudSync.onEnded(session);
         PARKED.remove(connection);
         ResourcePacks.release(session.packs);
         session.handler.unloadWorld();
@@ -377,17 +373,14 @@ public final class Sessions {
         if (session.connected()) {
             Sessions.disconnect(session, (Text)Text.literal((String)"Disconnected from ServerDock"));
         }
-        CloudSync.onRemoved(session);
         HISTORY.remove(session);
         ++revision;
     }
 
     public static void shutdown() {
-        CloudSync.onShutdown(List.copyOf(PARKED.values()));
         for (Session session : List.copyOf(PARKED.values())) {
             Sessions.disconnect(session, (Text)Text.literal((String)"Minecraft is closing"));
         }
-        CloudSync.reset();
         PARKED.clear();
         HISTORY.clear();
         pendingResume = null;

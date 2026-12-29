@@ -6,21 +6,17 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
-import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Optional ServerDock Cloud metadata sync.
+ * Minimal ServerDock Cloud sync.
  *
- * This mirrors local parked-session state to the cloud backend registry
- * (origin "local"). It does NOT keep any Minecraft TCP connection alive by
- * itself: a connection only survives this PC while an independent remote
- * worker process holds its own connection (see serverdock-cloud/DESIGN.md).
- *
- * All work runs on a single daemon thread; callers (main thread) never block.
+ * Manages a single cloud session registration with the backend.
+ * Sends heartbeats while connected. No worker terminology.
+ * All work runs on a single daemon thread; callers never block.
  * The API token is read from DockConfig and is never logged.
  */
 public final class CloudSync {
@@ -32,155 +28,125 @@ public final class CloudSync {
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .build();
-    private static final Map<UUID, String> STATUS = new ConcurrentHashMap<>();
-    private static volatile long lastHeartbeatMillis = 0;
 
-    private CloudSync() {
-    }
+    private static final AtomicReference<State> STATE = new AtomicReference<>(State.DISCONNECTED);
+    private static volatile String lastError = "";
+    private static volatile String sessionId = "";
+    private static volatile long lastHeartbeatMillis = 0;
+    private static volatile long lastAttemptMillis = 0;
+
+    private CloudSync() {}
+
+    public enum State { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
+
+    public static State getState() { return STATE.get(); }
+    public static String getLastError() { return lastError; }
+    public static String getSessionId() { return sessionId; }
 
     public static boolean enabled() {
         DockConfig c = ActiveServers.CONFIG;
         return c.cloudEnabled() && !c.backendUrl().isBlank() && !c.cloudToken().isBlank();
     }
 
-    private static String clientId() {
+    public static String clientId() {
         String id = ActiveServers.CONFIG.cloudClientId();
-        if (!id.isBlank()) {
-            return id;
-        }
+        if (!id.isBlank()) return id;
         String generated = "desktop-" + UUID.randomUUID();
-        try {
-            ActiveServers.CONFIG.assignClientId(generated);
-        } catch (IOException ex) {
-            ActiveServers.LOGGER.warn("Could not persist cloud client id", ex);
-        }
+        try { ActiveServers.CONFIG.assignClientId(generated); }
+        catch (IOException ex) { ActiveServers.LOGGER.warn("Could not persist cloud client id", ex); }
         return generated;
     }
 
-    public static void reset() {
-        STATUS.clear();
-        lastHeartbeatMillis = 0;
-    }
-
-    public static void onParked(Sessions.Session session) {
+    public static void requestConnect() {
+        if (!enabled()) { setError("Cloud not configured"); return; }
+        if (STATE.get() == State.CONNECTING || STATE.get() == State.CONNECTED) return;
+        STATE.set(State.CONNECTING);
+        lastError = "";
         enqueue(() -> {
-            if (!enabled()) return;
-            String body = jsonObject(
-                    "id", session.id.toString(),
-                    "clientId", clientId(),
-                    "serverAddress", session.server.address,
-                    "serverName", session.server.name,
-                    "origin", "local",
-                    "status", "parked");
             try {
-                send("POST", "/api/v1/sessions/register", body);
-                STATUS.put(session.id, "parked (local)");
-            } catch (IOException | InterruptedException ex) {
-                ActiveServers.LOGGER.warn("ServerDock Cloud register failed: {}", ex.getMessage());
-            }
-        });
-    }
-
-    public static void onResumed(Sessions.Session session) {
-        enqueue(() -> {
-            if (!enabled()) return;
-            try {
-                send("POST", "/api/v1/sessions/" + session.id + "/heartbeat",
-                        jsonObject("clientId", clientId(), "status", "resumed_local"));
-                STATUS.put(session.id, "resumed (local)");
-            } catch (IOException | InterruptedException ex) {
-                ActiveServers.LOGGER.warn("ServerDock Cloud resume failed: {}", ex.getMessage());
-            }
-        });
-    }
-
-    public static void onEnded(Sessions.Session session) {
-        enqueue(() -> {
-            if (!enabled()) return;
-            try {
-                send("POST", "/api/v1/sessions/" + session.id + "/heartbeat",
-                        jsonObject("clientId", clientId(), "status", "disconnected"));
-                STATUS.put(session.id, "disconnected");
-            } catch (IOException | InterruptedException ex) {
-                ActiveServers.LOGGER.warn("ServerDock Cloud ended failed: {}", ex.getMessage());
-            }
-        });
-    }
-
-    public static void onRemoved(Sessions.Session session) {
-        enqueue(() -> {
-            STATUS.remove(session.id);
-            if (!enabled()) return;
-            try {
-                send("DELETE", "/api/v1/sessions/" + session.id + "?clientId=" + clientId(), null);
-            } catch (IOException | InterruptedException ex) {
-                ActiveServers.LOGGER.warn("ServerDock Cloud remove failed: {}", ex.getMessage());
-            }
-        });
-    }
-
-    public static void onShutdown(java.util.List<Sessions.Session> parked) {
-        enqueue(() -> {
-            if (!enabled()) return;
-            for (Sessions.Session s : parked) {
-                try {
-                    send("POST", "/api/v1/sessions/" + s.id + "/heartbeat",
-                            jsonObject("clientId", clientId(), "status", "disconnected"));
-                } catch (IOException | InterruptedException ex) {
-                    ActiveServers.LOGGER.warn("ServerDock Cloud shutdown failed: {}", ex.getMessage());
+                String body = jsonObject(
+                        "clientId", clientId(),
+                        "serverAddress", getCurrentServerAddress(),
+                        "serverName", getCurrentServerName(),
+                        "origin", "local",
+                        "status", "connected");
+                String resp = send("POST", "/api/v1/sessions/register", body);
+                String id = extractJsonValue(resp, "id");
+                if (id != null && !id.isBlank()) {
+                    sessionId = id;
+                    STATE.set(State.CONNECTED);
+                    lastHeartbeatMillis = System.currentTimeMillis();
+                } else {
+                    setError("Invalid backend response");
                 }
+            } catch (IOException | InterruptedException ex) {
+                setError(ex.getMessage());
             }
         });
     }
 
-    /** Called from Sessions.tick(); throttled to one round per 30s. */
+    public static void requestDisconnect() {
+        String id = sessionId;
+        if (id.isBlank()) { STATE.set(State.DISCONNECTED); return; }
+        STATE.set(State.DISCONNECTED);
+        sessionId = "";
+        lastError = "";
+        enqueue(() -> {
+            try {
+                send("DELETE", "/api/v1/sessions/" + id + "?clientId=" + clientId(), null);
+            } catch (IOException | InterruptedException ignored) {}
+        });
+    }
+
+    /** Called from Sessions.tick() periodically. */
     public static void tick() {
-        if (!enabled()) return;
+        if (!enabled()) { STATE.set(State.DISCONNECTED); return; }
+        if (STATE.get() != State.CONNECTED) return;
         long now = System.currentTimeMillis();
         if (now - lastHeartbeatMillis < 30_000L) return;
         lastHeartbeatMillis = now;
-        java.util.List<Sessions.Session> snapshot = Sessions.list();
+        String id = sessionId;
+        if (id.isBlank()) { STATE.set(State.DISCONNECTED); return; }
         enqueue(() -> {
-            for (Sessions.Session s : snapshot) {
-                if (s.connected()) {
-                    try {
-                        send("POST", "/api/v1/sessions/" + s.id + "/heartbeat",
-                                jsonObject("clientId", clientId(), "status", "parked"));
-                        STATUS.put(s.id, "parked (local)");
-                    } catch (IOException | InterruptedException ex) {
-                        ActiveServers.LOGGER.warn("ServerDock Cloud heartbeat failed: {}", ex.getMessage());
-                    }
-                }
+            try {
+                send("POST", "/api/v1/sessions/" + id + "/heartbeat",
+                        jsonObject("clientId", clientId(), "status", "connected"));
+            } catch (IOException | InterruptedException ex) {
+                setError("Heartbeat failed: " + ex.getMessage());
             }
         });
     }
 
-    public static String describe(Sessions.Session session) {
-        if (!enabled()) {
-            return "cloud: off";
+    private static void setError(String msg) {
+        lastError = msg;
+        STATE.set(State.ERROR);
+        ActiveServers.LOGGER.warn("ServerDock Cloud error: {}", msg);
+    }
+
+    private static String getCurrentServerAddress() {
+        var c = net.minecraft.client.MinecraftClient.getInstance();
+        var handler = c.getNetworkHandler();
+        if (handler != null && handler.getServerInfo() != null) {
+            return handler.getServerInfo().address;
         }
-        if (session == null) {
-            return "cloud: on";
+        return "unknown";
+    }
+
+    private static String getCurrentServerName() {
+        var c = net.minecraft.client.MinecraftClient.getInstance();
+        var handler = c.getNetworkHandler();
+        if (handler != null && handler.getServerInfo() != null) {
+            return handler.getServerInfo().name;
         }
-        String s = STATUS.get(session.id);
-        return "cloud: " + (s == null ? "unknown" : s);
+        return "Unknown Server";
     }
 
     private static void enqueue(Runnable task) {
-        try {
-            EXECUTOR.execute(() -> {
-                try {
-                    task.run();
-                } catch (Exception ex) {
-                    ActiveServers.LOGGER.warn("ServerDock Cloud sync failed: {}", ex.getMessage());
-                }
-            });
-        } catch (Exception ex) {
-            ActiveServers.LOGGER.warn("ServerDock Cloud sync rejected: {}", ex.getMessage());
-        }
+        try { EXECUTOR.execute(() -> { try { task.run(); } catch (Exception ex) { setError("Sync failed: " + ex.getMessage()); } }); }
+        catch (Exception ex) { setError("Sync rejected: " + ex.getMessage()); }
     }
 
-    private static void send(String method, String path, String jsonBody) throws IOException, InterruptedException {
+    private static String send(String method, String path, String jsonBody) throws IOException, InterruptedException {
         String base = ActiveServers.CONFIG.backendUrl().replaceAll("/+$", "");
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(base + path))
                 .timeout(Duration.ofSeconds(8))
@@ -196,9 +162,9 @@ public final class CloudSync {
         }
         HttpResponse<String> response = HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() >= 400) {
-            // Never log request headers/body (token safety); status+path only.
-            ActiveServers.LOGGER.warn("ServerDock Cloud {} {} -> HTTP {}", method, path, response.statusCode());
+            throw new IOException("HTTP " + response.statusCode());
         }
+        return response.body();
     }
 
     private static String jsonObject(String... keyValues) {
@@ -214,5 +180,21 @@ public final class CloudSync {
         if (value == null) return "";
         return value.replace("\\", "\\\\").replace("\"", "\\\"")
                 .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
+    }
+
+    private static String extractJsonValue(String json, String key) {
+        String search = "\"" + key + "\":\"";
+        int idx = json.indexOf(search);
+        if (idx < 0) return null;
+        idx += search.length();
+        int end = json.indexOf('"', idx);
+        return end > idx ? json.substring(idx, end) : null;
+    }
+
+    public static void reset() {
+        STATE.set(State.DISCONNECTED);
+        lastError = "";
+        sessionId = "";
+        lastHeartbeatMillis = 0;
     }
 }

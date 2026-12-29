@@ -1,9 +1,9 @@
 {
   "name": "serverdock-cloud-worker",
-  "version": "0.1.0",
-  "private": true,
+  "version": "1.0.0",
+  "description": "Headless Minecraft protocol worker for ServerDock Cloud session persistence",
   "type": "module",
-  "description": "Remote Minecraft protocol client worker: holds an independent TCP session to a Minecraft server so presence does not depend on the local PC.",
+  "main": "worker.mjs",
   "scripts": {
     "start": "node worker.mjs",
     "test": "node --test worker.test.mjs"
@@ -12,6 +12,6 @@
     "minecraft-protocol": "^1.68.0"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=20"
   }
 }

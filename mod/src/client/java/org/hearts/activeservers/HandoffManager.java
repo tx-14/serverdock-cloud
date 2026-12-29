@@ -1,0 +1,275 @@
+package org.hearts.activeservers;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayNetworkHandler;
+import net.minecraft.client.network.ServerInfo;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.inventory.Inventory;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtList;
+import net.minecraft.registry.RegistryKey;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.GameMode;
+
+/**
+ * Manages the cloud handoff protocol.
+ *
+ * Orchestrates the safe transfer of the player session from the local client
+ * to the remote worker:
+ *
+ * LOCAL_CONNECTED
+ *   -> HANDOFF_PREPARING (capture state, notify backend)
+ *   -> REMOTE_AUTHENTICATING (worker starts)
+ *   -> REMOTE_ESTABLISHED (worker joined server)
+ *   -> REMOTE_VERIFIED (worker confirms player online)
+ *   -> LOCAL_DISCONNECTED (local client disconnects)
+ *   -> CLOUD_SESSION_ACTIVE
+ *
+ * All network operations run on a dedicated executor; callers receive
+ * CompletableFuture for async coordination.
+ */
+public final class HandoffManager {
+    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "serverdock-handoff");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
+    private static final Gson GSON = new Gson();
+
+    private static final AtomicReference<State> STATE = new AtomicReference<>(State.IDLE);
+    private static volatile String lastError = "";
+    private static volatile String sessionId = "";
+    private static volatile long lastPollMillis = 0;
+
+    private HandoffManager() {}
+
+    public enum State {
+        IDLE,
+        PREPARING,
+        WAITING_WORKER,
+        WORKER_CONNECTED,
+        VERIFYING,
+        COMPLETING,
+        FAILED
+    }
+
+    public static State getState() { return STATE.get(); }
+    public static String getLastError() { return lastError; }
+    public static String getSessionId() { return sessionId; }
+
+    public static boolean isHandoffInProgress() {
+        State s = STATE.get();
+        return s != State.IDLE && s != State.FAILED;
+    }
+
+    /** Captures essential player state for handoff. */
+    public static PlayerState capturePlayerState() {
+        MinecraftClient client = MinecraftClient.getInstance();
+        ClientPlayNetworkHandler handler = client.getNetworkHandler();
+        if (handler == null || client.world == null || client.player == null) {
+            return null;
+        }
+        ServerInfo server = handler.getServerInfo();
+        if (server == null) return null;
+
+        PlayerEntity player = client.player;
+        ClientWorld world = client.world;
+
+        PlayerState state = new PlayerState();
+        state.serverAddress = server.address;
+        state.serverName = server.name;
+        state.dimension = world.getRegistryKey().getValue().toString();
+        state.x = player.getX();
+        state.y = player.getY();
+        state.z = player.getZ();
+        state.yaw = player.getYaw();
+        state.pitch = player.getPitch();
+        state.health = player.getHealth();
+        state.foodLevel = player.getHungerManager().getFoodLevel();
+        net.minecraft.world.GameMode gm = client.interactionManager != null ? client.interactionManager.getCurrentGameMode() : null;
+        state.gameMode = gm != null ? gm.getSimpleTranslatableName().getString() : "survival";
+        state.experience = player.experienceLevel;
+        state.experienceProgress = player.experienceProgress;
+        // Inventory serialization skipped for now (component-based in 1.21+)
+        return state;
+    }
+
+    /** Starts the handoff process. Returns future that completes when handoff succeeds or fails. */
+    public static CompletableFuture<Boolean> startHandoff() {
+        if (isHandoffInProgress()) {
+            return CompletableFuture.completedFuture(false);
+        }
+        STATE.set(State.PREPARING);
+        lastError = "";
+        sessionId = "";
+
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                // 1. Capture player state
+                PlayerState playerState = capturePlayerState();
+                if (playerState == null) {
+                    setError("Not connected to a server");
+                    return false;
+                }
+
+                // 2. Register session with backend (if not already)
+                String backendUrl = ActiveServers.CONFIG.backendUrl();
+                String token = ActiveServers.CONFIG.cloudToken();
+                String clientId = CloudSync.clientId();
+
+                // First register session
+                JsonObject regBody = new JsonObject();
+                regBody.addProperty("clientId", clientId);
+                regBody.addProperty("serverAddress", playerState.serverAddress);
+                regBody.addProperty("serverName", playerState.serverName);
+                regBody.addProperty("origin", "local");
+                regBody.addProperty("status", "local_connected");
+
+                String regResp = send(backendUrl, "POST", "/api/v1/sessions/register", regBody, token);
+                JsonObject regJson = GSON.fromJson(regResp, JsonObject.class);
+                sessionId = regJson.get("id").getAsString();
+
+                // 3. Start handoff with player state
+                JsonObject handoffBody = new JsonObject();
+                handoffBody.addProperty("clientId", clientId);
+                handoffBody.add("playerState", GSON.toJsonTree(playerState));
+
+                String handoffResp = send(backendUrl, "POST", "/api/v1/sessions/" + sessionId + "/handoff/start", handoffBody, token);
+                JsonObject handoffJson = GSON.fromJson(handoffResp, JsonObject.class);
+                if (!"handoff_preparing".equals(handoffJson.get("status").getAsString())) {
+                    setError("Backend rejected handoff start");
+                    return false;
+                }
+
+                STATE.set(State.WAITING_WORKER);
+                // 4. Poll for worker connection and verification
+                return pollForCompletion(backendUrl, token, clientId);
+
+            } catch (IOException | InterruptedException ex) {
+                setError("Handoff failed: " + ex.getMessage());
+                return false;
+            }
+        }, EXECUTOR);
+    }
+
+    private static boolean pollForCompletion(String backendUrl, String token, String clientId) throws IOException, InterruptedException {
+        long deadline = System.currentTimeMillis() + 120_000; // 2 minute timeout
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(2000);
+            String resp = send(backendUrl, "GET", "/api/v1/sessions/" + sessionId + "?clientId=" + clientId, null, token);
+            JsonObject json = GSON.fromJson(resp, JsonObject.class);
+            String status = json.get("status").getAsString();
+
+            switch (status) {
+                case "remote_authenticating":
+                    STATE.set(State.WAITING_WORKER);
+                    break;
+                case "remote_established":
+                    STATE.set(State.WORKER_CONNECTED);
+                    break;
+                case "remote_verified":
+                    STATE.set(State.VERIFYING);
+                    break;
+                case "local_disconnected":
+                case "cloud_active":
+                    STATE.set(State.COMPLETING);
+                    // Complete the handoff locally
+                    completeLocalDisconnect();
+                    return true;
+                case "handoff_failed":
+                    String error = json.has("lastError") ? json.get("lastError").getAsString() : "Unknown error";
+                    setError("Worker reported failure: " + error);
+                    return false;
+            }
+        }
+        setError("Handoff timed out waiting for worker");
+        return false;
+    }
+
+    private static void completeLocalDisconnect() {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.getNetworkHandler() != null) {
+            // Send disconnect packet and clean up
+            client.getNetworkHandler().getConnection().disconnect(
+                net.minecraft.text.Text.literal("Session moved to cloud")
+            );
+        }
+        // Return to title screen
+        client.execute(() -> client.setScreen(new net.minecraft.client.gui.screen.TitleScreen()));
+    }
+
+    public static void cancelHandoff(String reason) {
+        if (!isHandoffInProgress()) return;
+        try {
+            if (!sessionId.isBlank()) {
+                String backendUrl = ActiveServers.CONFIG.backendUrl();
+                String token = ActiveServers.CONFIG.cloudToken();
+                String clientId = CloudSync.clientId();
+                JsonObject body = new JsonObject();
+                body.addProperty("clientId", clientId);
+                body.addProperty("error", reason);
+                send(backendUrl, "POST", "/api/v1/sessions/" + sessionId + "/handoff/fail", body, token);
+            }
+        } catch (Exception ignored) {}
+        setError(reason);
+    }
+
+    private static void setError(String msg) {
+        lastError = msg;
+        STATE.set(State.FAILED);
+        ActiveServers.LOGGER.warn("Handoff error: {}", msg);
+    }
+
+    private static String send(String baseUrl, String method, String path, JsonObject body, String token) throws IOException, InterruptedException {
+        String url = baseUrl.replaceAll("/+$", "") + path;
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(15))
+                .header("Authorization", "Bearer " + token)
+                .header("Accept", "application/json");
+        if ("POST".equals(method)) {
+            builder.header("Content-Type", "application/json");
+            builder.POST(HttpRequest.BodyPublishers.ofString(body == null ? "{}" : GSON.toJson(body)));
+        } else if ("DELETE".equals(method)) {
+            builder.DELETE();
+        } else {
+            builder.GET();
+        }
+        HttpResponse<String> response = HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() >= 400) {
+            throw new IOException("HTTP " + response.statusCode() + ": " + response.body());
+        }
+        return response.body();
+    }
+
+    /** Player state serializable to JSON for handoff. */
+    public static class PlayerState {
+        public String serverAddress;
+        public String serverName;
+        public String dimension;
+        public double x, y, z;
+        public float yaw, pitch;
+        public float health;
+        public int foodLevel;
+        public String gameMode;
+        public int experience;
+        public float experienceProgress;
+    }
+}

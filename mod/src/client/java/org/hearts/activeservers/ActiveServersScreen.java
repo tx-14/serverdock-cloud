@@ -1,179 +1,113 @@
-
 package org.hearts.activeservers;
 
-import java.util.Collection;
-import java.util.IdentityHashMap;
-import java.util.List;
-import java.util.Map;
 import net.minecraft.client.input.KeyInput;
 import net.minecraft.text.Text;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
-import net.minecraft.client.gui.widget.EntryListWidget;
-import net.minecraft.client.gui.Element;
-import net.minecraft.client.gui.screen.multiplayer.ConnectScreen;
 import net.minecraft.client.gui.widget.ButtonWidget;
-import net.minecraft.client.gui.screen.multiplayer.MultiplayerServerListWidget;
 import net.minecraft.client.gui.screen.Screen;
-import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
-import net.minecraft.client.network.ServerAddress;
-import net.minecraft.client.option.ServerList;
-import net.minecraft.client.network.ServerInfo;
-import org.hearts.activeservers.Sessions;
-import org.hearts.activeservers.SettingsScreen;
 
-public final class ActiveServersScreen
-extends MultiplayerScreen {
+public final class ActiveServersScreen extends Screen {
     private final Screen parentScreen;
-    private MemoryServerList memory;
-    private final Map<ServerInfo, Sessions.Session> rows = new IdentityHashMap<ServerInfo, Sessions.Session>();
-    private ButtonWidget resumeButton;
+    private ButtonWidget backButton;
     private ButtonWidget disconnectButton;
-    private int lastRevision;
 
     public ActiveServersScreen(Screen parent) {
-        super(parent);
+        super(Text.literal("ServerDock Cloud"));
         this.parentScreen = parent;
     }
 
+    @Override
     protected void init() {
-        this.memory = new MemoryServerList(this.client);
-        this.rows.clear();
-        for (Sessions.Session session : Sessions.list()) {
-            ServerInfo copy = new ServerInfo(session.server.name, session.server.address, session.server.getServerType());
-            copy.copyWithSettingsFrom(session.server);
-            copy.setStatus(ServerInfo.Status.INITIAL);
-            this.memory.add(copy, false);
-            this.rows.put(copy, session);
-        }
-        this.serverListWidget = (MultiplayerServerListWidget)this.addDrawableChild(new ActiveList(this, this.client, this.width, Math.max(40, this.height - 104), 38, this.memory));
-        this.resumeButton = (ButtonWidget)this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"Resume"), b -> this.resumeSelected()).dimensions(this.width / 2 - 154, this.height - 56, 74, 20).build());
-        this.disconnectButton = (ButtonWidget)this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"Disconnect"), b -> {
-            Sessions.Session selected = this.selected();
-            if (selected != null) {
-                Sessions.remove(selected);
-                this.client.setScreen((Screen)new ActiveServersScreen(this.parentScreen));
-            }
-        }).dimensions(this.width / 2 - 76, this.height - 56, 74, 20).build());
-        this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"Settings"), b -> this.client.setScreen((Screen)new SettingsScreen((Screen)this))).dimensions(this.width / 2 + 2, this.height - 56, 74, 20).build());
-        this.addDrawableChild(ButtonWidget.builder((Text)Text.literal((String)"Back"), b -> this.close()).dimensions(this.width / 2 + 80, this.height - 56, 74, 20).build());
-        this.lastRevision = Sessions.revision();
-        this.updateButtonActivationStates();
+        int w = 200, h = 24;
+        int x = (this.width - w) / 2;
+        int y = (this.height - h) / 2 + 60;
+
+        this.backButton = (ButtonWidget) this.addDrawableChild(ButtonWidget.builder(
+                Text.literal("Back"), b -> this.close())
+                .dimensions(x, y, w, h).build());
+
+        this.disconnectButton = (ButtonWidget) this.addDrawableChild(ButtonWidget.builder(
+                Text.literal("Disconnect Cloud"), b -> onDisconnectClick())
+                .dimensions(x, y - h - 8, w, h).build());
+
+        updateButtonsForState();
     }
 
-    private Sessions.Session selected() {
-        if (this.serverListWidget != null) {
-            MultiplayerServerListWidget.Entry selectedEntry = this.serverListWidget.getSelectedOrNull();
-            if (selectedEntry instanceof MultiplayerServerListWidget.ServerEntry) {
-                return this.rows.get(((MultiplayerServerListWidget.ServerEntry)selectedEntry).getServer());
-            }
-        }
-        return null;
-    }
-
-    private void resumeSelected() {
-        if (this.serverListWidget != null) {
-            MultiplayerServerListWidget.Entry selectedEntry = this.serverListWidget.getSelectedOrNull();
-            if (selectedEntry instanceof MultiplayerServerListWidget.ServerEntry) {
-                this.connect(((MultiplayerServerListWidget.ServerEntry)selectedEntry).getServer());
-            }
+    private void onDisconnectClick() {
+        HandoffManager.cancelHandoff("Disconnected from cloud via menu");
+        if (HandoffManager.getState() == HandoffManager.State.COMPLETING) {
+            // Already in cloud session - request worker disconnect
+            // The worker will handle this via backend
         }
     }
 
-    public void connect(ServerInfo info) {
-        Sessions.Session session = this.rows.get(info);
-        if (session == null) {
-            return;
-        }
-        if (session.connected()) {
-            Sessions.resume(session);
-        } else {
-            Sessions.remove(session);
-            ConnectScreen.connect((Screen)this, (MinecraftClient)this.client, (ServerAddress)ServerAddress.parse((String)info.address), (ServerInfo)info, (boolean)false, null);
-        }
+    private void updateButtonsForState() {
+        if (this.disconnectButton == null) return;
+        var state = HandoffManager.getState();
+        boolean inCloud = (state == HandoffManager.State.COMPLETING);
+        this.disconnectButton.active = inCloud || HandoffManager.isHandoffInProgress();
+        this.disconnectButton.setMessage(Text.literal(inCloud ? "Disconnect Cloud" : "Cancel Handoff"));
     }
 
-    protected void updateButtonActivationStates() {
-        if (this.resumeButton == null || this.disconnectButton == null) {
-            return;
-        }
-        Sessions.Session selected = this.selected();
-        this.resumeButton.active = selected != null;
-        this.disconnectButton.active = selected != null;
-        this.resumeButton.setMessage((Text)Text.literal((String)(selected != null && !selected.connected() ? "Reconnect" : "Resume")));
-        this.disconnectButton.setMessage((Text)Text.literal((String)(selected != null && !selected.connected() ? "Remove" : "Disconnect")));
-    }
-
-    public ServerList getServerList() {
-        return this.memory;
-    }
-
+    @Override
     public void tick() {
-        this.getServerListPinger().tick();
-        if (this.lastRevision != Sessions.revision()) {
-            this.client.setScreen((Screen)new ActiveServersScreen(this.parentScreen));
-            return;
-        }
-        this.updateButtonActivationStates();
+        updateButtonsForState();
     }
 
-    protected void refreshWidgetPositions() {
-        if (this.serverListWidget != null) {
-            this.removed();
+    @Override
+    public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        super.render(context, mouseX, mouseY, delta);
+
+        context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, this.height / 2 - 100, -1);
+
+        var state = HandoffManager.getState();
+        String statusText = switch (state) {
+            case IDLE -> "Not connected to cloud";
+            case PREPARING -> "Preparing handoff...";
+            case WAITING_WORKER -> "Waiting for cloud worker...";
+            case WORKER_CONNECTED -> "Worker connected, verifying player...";
+            case VERIFYING -> "Verifying player online...";
+            case COMPLETING -> "Cloud session active";
+            case FAILED -> "Handoff failed";
+        };
+        int color = switch (state) {
+            case COMPLETING -> 0x55FF55;
+            case FAILED -> 0xFF5555;
+            case WAITING_WORKER, WORKER_CONNECTED, VERIFYING -> 0xFFAA00;
+            case PREPARING -> 0xFFAA00;
+            default -> 0xAAAAAA;
+        };
+        context.drawCenteredTextWithShadow(this.textRenderer,
+                Text.literal("Status: " + statusText), this.width / 2, this.height / 2 - 60, color);
+
+        String error = HandoffManager.getLastError();
+        if (!error.isBlank()) {
+            context.drawCenteredTextWithShadow(this.textRenderer,
+                    Text.literal(error), this.width / 2, this.height / 2 - 20, 0xFF5555);
         }
-        this.clearAndInit();
+
+        if (state == HandoffManager.State.COMPLETING) {
+            String id = HandoffManager.getSessionId();
+            if (!id.isBlank()) {
+                context.drawCenteredTextWithShadow(this.textRenderer,
+                        Text.literal("Session: " + id.substring(0, Math.min(8, id.length())) + "..."),
+                        this.width / 2, this.height / 2 + 20, 0x888888);
+            }
+        }
     }
 
+    @Override
     public boolean keyPressed(KeyInput input) {
-        if (input.key() == 294) {
-            this.client.setScreen((Screen)new ActiveServersScreen(this.parentScreen));
+        if (input.key() == 294) { // F10
+            this.close();
             return true;
         }
         return super.keyPressed(input);
     }
 
-    public void render(DrawContext context, int mouseX, int mouseY, float delta) {
-        Sessions.Session selected;
-        super.render(context, mouseX, mouseY, delta);
-        context.drawCenteredTextWithShadow(this.textRenderer, (Text)Text.literal((String)"ServerDock"), this.width / 2, 12, -1);
-        if (this.rows.isEmpty()) {
-            context.drawCenteredTextWithShadow(this.textRenderer, (Text)Text.literal((String)"Shift + Disconnect on a server to keep it here."), this.width / 2, this.height / 2 - 10, -5592406);
-        }
-        String message = (selected = this.selected()) == null ? "Sessions stay connected while Minecraft is running. " + CloudSync.describe(null) : (selected.connected() ? (selected.packUpdatePending() ? "Resource pack update ready \u2014 resume to apply it. " : "Connected in the background \u2014 double-click to resume. ") + CloudSync.describe(selected) : "Disconnected: " + (selected.failure == null ? "Connection ended" : selected.failure.getString()) + " " + CloudSync.describe(selected));
-        context.drawCenteredTextWithShadow(this.textRenderer, this.textRenderer.trimToWidth(message, Math.max(40, this.width - 24)), this.width / 2, this.height - 25, selected != null && !selected.connected() ? -30584 : -5592406);
-    }
-
+    @Override
     public void close() {
         this.client.setScreen(this.parentScreen);
     }
-
-    private static final class MemoryServerList
-    extends ServerList {
-        MemoryServerList(MinecraftClient client) {
-            super(client);
-        }
-
-        public void saveFile() {
-        }
-    }
-
-    private static final class ActiveList
-    extends MultiplayerServerListWidget {
-        ActiveList(MultiplayerScreen screen, MinecraftClient client, int width, int height, int top, ServerList servers) {
-            super(screen, client, width, height, top, 36);
-            this.setServers(servers);
-        }
-
-        public void setServers(ServerList servers) {
-            super.setServers(servers);
-            for (MultiplayerServerListWidget.Entry entry : this.children().stream()
-                    .filter(e -> e instanceof MultiplayerServerListWidget.Entry)
-                    .map(e -> (MultiplayerServerListWidget.Entry)e)
-                    .toList()) {
-                if (entry instanceof MultiplayerServerListWidget.ServerEntry) continue;
-                this.removeEntry(entry);
-            }
-        }
-    }
 }
-
