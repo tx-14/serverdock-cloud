@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ServerInfo;
+import net.minecraft.util.Util;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.client.input.Input;
 import net.minecraft.entity.player.PlayerEntity;
@@ -56,6 +57,9 @@ public final class HandoffManager {
     private static volatile long lastPollMillis = 0;
     private static volatile boolean cancelRequested = false;
     private static volatile String cancelReason = "";
+    private static volatile boolean localDisconnectSignalled = false;
+    private static volatile String authUserCode = "";
+    private static volatile String authVerificationUri = "";
 
     private HandoffManager() {}
 
@@ -72,6 +76,8 @@ public final class HandoffManager {
     public static State getState() { return STATE.get(); }
     public static String getLastError() { return lastError; }
     public static String getSessionId() { return sessionId; }
+    public static String getAuthUserCode() { return authUserCode; }
+    public static String getAuthVerificationUri() { return authVerificationUri; }
 
     public static boolean isHandoffInProgress() {
         State s = STATE.get();
@@ -163,12 +169,18 @@ public final class HandoffManager {
         sessionId = "";
         cancelRequested = false;
         cancelReason = "";
+        localDisconnectSignalled = false;
+        authUserCode = "";
+        authVerificationUri = "";
         ActiveServers.LOGGER.info("HANDOFF_STARTED capture dimension={} pos={},{},{} yaw={} pitch={} gamemode={}",
                 playerState.dimension, playerState.x, playerState.y, playerState.z,
                 playerState.yaw, playerState.pitch, playerState.gameMode);
 
         return CompletableFuture.supplyAsync(() -> {
             try {
+                // Wake the (possibly sleeping, free-tier) worker in parallel so
+                // it is awake by the time the handoff becomes pending.
+                wakeWorker();
 
                 // 2. Register session with backend (if not already)
                 String backendUrl = ActiveServers.CONFIG.backendUrl();
@@ -210,6 +222,49 @@ public final class HandoffManager {
         }, EXECUTOR);
     }
 
+    /** Fire-and-forget wake-up ping for the free-tier worker service. */
+    private static void wakeWorker() {
+        String url = ActiveServers.CONFIG.workerHealthUrl();
+        if (url == null || url.isBlank()) return;
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(10)).GET().build();
+            HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString())
+                    .exceptionally(ex -> null);
+        } catch (Exception ignored) {}
+    }
+
+    /** Poll the device-code relay; on a new code, show it and open the browser. */
+    private static void fetchAuthCode(String backendUrl, String token, String clientId) {
+        try {
+            String resp = send(backendUrl, "GET",
+                    "/api/v1/sessions/" + sessionId + "/handoff/auth_code?clientId=" + clientId, null, token);
+            JsonObject json = GSON.fromJson(resp, JsonObject.class);
+            if (!json.has("pending") || !json.get("pending").getAsBoolean()) return;
+            String code = json.has("userCode") ? json.get("userCode").getAsString() : "";
+            String uri = json.has("verificationUri") ? json.get("verificationUri").getAsString()
+                    : "https://www.microsoft.com/link";
+            if (code.isBlank() || code.equals(authUserCode)) return;
+            authUserCode = code;
+            authVerificationUri = uri;
+            ActiveServers.LOGGER.info("Microsoft sign-in code {} at {}", code, uri);
+            MinecraftClient client = MinecraftClient.getInstance();
+            client.execute(() -> {
+                try {
+                    Util.getOperatingSystem().open(uri);
+                } catch (Exception ex) {
+                    ActiveServers.LOGGER.warn("Could not open browser for sign-in: {}", ex.getMessage());
+                }
+                if (client.player != null) {
+                    client.player.sendMessage(net.minecraft.text.Text.literal(
+                            "ServerDock: sign in at " + uri + " with code " + code), false);
+                }
+            });
+        } catch (Exception ex) {
+            ActiveServers.LOGGER.warn("Could not fetch sign-in code: {}", ex.getMessage());
+        }
+    }
+
     private static boolean pollForCompletion(String backendUrl, String token, String clientId) throws IOException, InterruptedException {
         long deadline = System.currentTimeMillis() + 120_000; // 2 minute timeout
         while (System.currentTimeMillis() < deadline) {
@@ -223,12 +278,43 @@ public final class HandoffManager {
                 setError(cancelReason.isBlank() ? "Cancelled by user" : cancelReason);
                 return false;
             }
-            Thread.sleep(2000);
+            Thread.sleep(1000);
             String resp = send(backendUrl, "GET", "/api/v1/sessions/" + sessionId + "?clientId=" + clientId, null, token);
             JsonObject json = GSON.fromJson(resp, JsonObject.class);
             String status = json.get("status").getAsString();
 
+            // While waiting on the user (browser approval / local disconnect),
+            // keep extending the deadline so approval time is not a timeout.
+            if (status.equals("auth_pending") || status.equals("waiting_local_disconnect") || status.equals("awaiting_worker")) {
+                deadline = Math.max(deadline, System.currentTimeMillis() + 120_000);
+            }
+
             switch (status) {
+                case "auth_pending": {
+                    STATE.set(State.WAITING_WORKER);
+                    fetchAuthCode(backendUrl, token, clientId);
+                    break;
+                }
+                case "waiting_local_disconnect": {
+                    STATE.set(State.WAITING_WORKER);
+                    if (!localDisconnectSignalled) {
+                        localDisconnectSignalled = true;
+                        try {
+                            JsonObject ldBody = new JsonObject();
+                            ldBody.addProperty("clientId", clientId);
+                            send(backendUrl, "POST", "/api/v1/sessions/" + sessionId + "/handoff/local_disconnected", ldBody, token);
+                        } catch (Exception ex) {
+                            ActiveServers.LOGGER.warn("Could not signal local disconnect: {}", ex.getMessage());
+                        }
+                        // Server rejected the worker's duplicate login; disconnect
+                        // ourselves now so the worker can join and verify position.
+                        completeLocalDisconnect();
+                    }
+                    break;
+                }
+                case "awaiting_worker":
+                    STATE.set(State.WAITING_WORKER);
+                    break;
                 case "remote_authenticating":
                     STATE.set(State.WAITING_WORKER);
                     break;

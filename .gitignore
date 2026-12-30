@@ -6,3 +6,8 @@ mod/run/
 .DS_Store
 .env
 .github/workflows/
+.refresh-token.txt
+worker/.refresh-token.txt
+worker/worker-profiles/
+worker/worker.lock
+worker/worker-state.json

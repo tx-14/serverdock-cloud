@@ -18,7 +18,9 @@ const DEFAULTS = {
   version: null,
   clientId: "worker-1",
   heartbeatMs: 30000,
-  pollIntervalMs: 5000,
+  pollIntervalMs: 2000,
+  authWaitMs: 300000,
+  waitingPollMs: 1000,
   keepAlive: true,
   checkTimeoutInterval: 30000,
   stallTimeoutMs: 90000,
@@ -198,6 +200,8 @@ export function loadConfigFromEnv() {
     clientId: process.env.CLIENT_ID || DEFAULTS.clientId,
     heartbeatMs: int("HEARTBEAT_MS", DEFAULTS.heartbeatMs),
     pollIntervalMs: int("POLL_INTERVAL_MS", DEFAULTS.pollIntervalMs),
+    authWaitMs: int("AUTH_WAIT_MS", DEFAULTS.authWaitMs),
+    waitingPollMs: int("WAITING_POLL_MS", DEFAULTS.waitingPollMs),
     keepAlive: bool("KEEP_ALIVE", true),
     checkTimeoutInterval: int("CHECK_TIMEOUT_INTERVAL", DEFAULTS.checkTimeoutInterval),
     stallTimeoutMs: int("STALL_TIMEOUT_MS", DEFAULTS.stallTimeoutMs),
@@ -260,7 +264,9 @@ export function createWorker(config, deps = {}) {
     fatalGeneration: -1,
     handoffFailed: false,
     sessionReleased: false,
-    timers: { poll: null, heartbeat: null, reconnect: null, play: null, settle: null, verifyTimeout: null, correction: null, watchdog: null },
+    timers: { poll: null, heartbeat: null, reconnect: null, play: null, settle: null, verifyTimeout: null, correction: null, watchdog: null, sessionCheck: null, authWait: null, waiting: null },
+    authPending: false,
+    waitingForLocalDisconnect: false,
     pollInFlight: false,
     connectInFlight: false,
     lastPacketAt: now(),
@@ -300,34 +306,37 @@ export function createWorker(config, deps = {}) {
   }
   w.backendRequest = backendRequest;
 
-  async function heartbeat(status, extra = {}) {
-    if (!w.sessionId) return;
-    // Session-liveness check: if the owner deleted the session or requested
-    // disconnect/resume in the backend, release the server slot gracefully
-    // so the local player can reclaim it (instead of lingering forever).
+  // Fast reclaim check: if the owner deleted the session or requested
+  // disconnect/resume in the backend, release the server slot gracefully so
+  // the local player can reclaim it within seconds (not heartbeat periods).
+  async function checkSessionReleased() {
+    if (!w.sessionId || w.sessionReleased) return w.sessionReleased;
+    const release = (backendStatus) => {
+      log("BACKEND_SESSION_ENDED_RELEASING", { sessionId: w.sessionId, backendStatus });
+      w.needsVerification = false;
+      w.positionResolved = true;
+      w.sessionReleased = true;
+      clearState();
+      try { w.client?.end("session_released"); } catch {}
+      return true;
+    };
     try {
       const current = await backendRequest("GET", `/api/v1/sessions/${w.sessionId}?clientId=${encodeURIComponent(ownerId())}`);
       if (!current || ["disconnected", "disconnect_requested", "resume_requested", "handoff_failed"].includes(current.status)) {
-        log("BACKEND_SESSION_ENDED_RELEASING", { sessionId: w.sessionId, backendStatus: current?.status ?? "missing" });
-        w.needsVerification = false;
-        w.positionResolved = true;
-        w.sessionReleased = true;
-        clearState();
-        try { w.client?.end("session_released"); } catch {}
-        return;
+        return release(current?.status ?? "missing");
       }
+      return false;
     } catch (e) {
-      if (/HTTP 404/.test(e.message)) {
-        log("BACKEND_SESSION_ENDED_RELEASING", { sessionId: w.sessionId, backendStatus: "missing" });
-        w.needsVerification = false;
-        w.positionResolved = true;
-        w.sessionReleased = true;
-        clearState();
-        try { w.client?.end("session_released"); } catch {}
-        return;
-      }
+      if (/HTTP 404/.test(e.message)) return release("missing");
       log("SESSION_CHECK_FAILED", { error: e.message });
+      return false;
     }
+  }
+  w.checkSessionReleased = checkSessionReleased;
+
+  async function heartbeat(status, extra = {}) {
+    if (!w.sessionId) return;
+    if (await checkSessionReleased()) return;
     try {
       await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/heartbeat`, workerBody({
         status,
@@ -617,6 +626,7 @@ export function createWorker(config, deps = {}) {
     if (w.fatalGeneration === w.generation) return;
     if (w.handoffFailed && !w.sessionId) return;
     if (w.sessionReleased) return;
+    if (w.waitingForLocalDisconnect) return;
     setState(WorkerState.BACKOFF);
     const base = Math.min(cfg.maxReconnectDelayMs, cfg.reconnectBaseMs * 2 ** w.reconnectAttempt);
     const delay = Math.min(cfg.maxReconnectDelayMs, base + Math.random() * 1000);
@@ -629,6 +639,48 @@ export function createWorker(config, deps = {}) {
     w.timers.reconnect.unref?.();
   }
   w.scheduleReconnect = scheduleReconnect;
+
+  // After a duplicate-login rejection: wait (fast poll) until the mod signals
+  // it disconnected locally, then reconnect immediately with no backoff.
+  function startWaitingForLocalDisconnect() {
+    if (w.timers.waiting) return;
+    const tick = async () => {
+      if (!w.waitingForLocalDisconnect || w.stopped) return;
+      if (now() > w.handoffDeadline) {
+        w.waitingForLocalDisconnect = false;
+        stopTimer("waiting");
+        void failHandoff("local_disconnect_wait_timeout", { verification: verificationPayload(false, "local_disconnect_timeout") });
+        return;
+      }
+      try {
+        const current = await backendRequest("GET", `/api/v1/sessions/${w.sessionId}?clientId=${encodeURIComponent(ownerId())}`);
+        if (!w.waitingForLocalDisconnect) return;
+        if (current?.status === "awaiting_worker") {
+          w.waitingForLocalDisconnect = false;
+          stopTimer("waiting");
+          w.reconnectAttempt = 0;
+          log("LOCAL_DISCONNECTED_SIGNAL_RECEIVED_RECONNECTING", { sessionId: w.sessionId });
+          connectToServer();
+          return;
+        }
+        if (!current || ["disconnected", "disconnect_requested", "resume_requested", "handoff_failed"].includes(current.status)) {
+          w.waitingForLocalDisconnect = false;
+          stopTimer("waiting");
+          w.sessionReleased = true;
+          w.needsVerification = false;
+          w.positionResolved = true;
+          clearState();
+          log("WAITING_ABORTED_SESSION_ENDED", { backendStatus: current?.status ?? "missing" });
+        }
+      } catch (e) {
+        log("WAITING_POLL_FAILED", { error: e.message });
+      }
+    };
+    w.timers.waiting = setInterval(() => { void tick(); }, cfg.waitingPollMs || 1000);
+    w.timers.waiting.unref?.();
+    void tick();
+  }
+  w.startWaitingForLocalDisconnect = startWaitingForLocalDisconnect;
 
   function startWatchdog() {
     stopTimer("watchdog");
@@ -686,6 +738,31 @@ export function createWorker(config, deps = {}) {
       clientSettings: { viewDistance: 10, enableServerListing: true },
     };
     if (cfg.auth === "microsoft" && cfg.refreshToken) options.refreshToken = cfg.refreshToken;
+    // On-demand device-code relay: when no cached Microsoft session exists,
+    // publish the one-time browser code to the owning mod via the backend.
+    if (cfg.auth === "microsoft") {
+      options.onMsaCode = async (data) => {
+        w.authPending = true;
+        const verificationUri = data.verification_uri || "https://www.microsoft.com/link";
+        const userCode = data.user_code || "";
+        log("DEVICE_CODE_REQUIRED", { verificationUri, userCode, expiresInSeconds: data.expires_in, sessionId: w.sessionId });
+        if (w.sessionId) {
+          try {
+            await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/auth_code`, workerBody({
+              verificationUri, userCode, expiresInSeconds: data.expires_in,
+            }));
+          } catch (e) { log("AUTH_CODE_RELAY_FAILED", { error: e.message }); }
+        }
+        stopTimer("authWait");
+        w.timers.authWait = setTimeout(() => {
+          if (w.authPending) {
+            log("AUTH_WAIT_TIMEOUT", { generation });
+            try { w.client?.end("auth_wait_timeout"); } catch {}
+          }
+        }, cfg.authWaitMs);
+        w.timers.authWait.unref?.();
+      };
+    }
 
     log("CONNECTING", { host: targetHost, port: targetPort, auth: cfg.auth, generation, username: authUsername });
 
@@ -819,7 +896,23 @@ export function createWorker(config, deps = {}) {
     // anti-bot rejection) — fires before PLAY, unlike "kicked".
     client.on("disconnect", (message) => {
       if (!alive()) return;
-      log("LOGIN_DISCONNECT", { reason: sanitizeForLog(String(message?.reason ?? message).slice(0, 400)), generation, state: client.state });
+      const reasonText = String(message?.reason ?? message ?? "");
+      log("LOGIN_DISCONNECT", { reason: sanitizeForLog(reasonText.slice(0, 400)), generation, state: client.state });
+      // Duplicate-login rejection (Pika/Velocity style): the server keeps the
+      // local connection and refuses this one. Ask the mod to disconnect
+      // itself, wait for its signal, then retry immediately — never fail.
+      if (w.sessionId && w.needsVerification && !w.positionResolved &&
+          /already logged on|already playing|already connected|already online|logged in from another|duplicate/i.test(reasonText)) {
+        w.waitingForLocalDisconnect = true;
+        w.duplicateRejected = true;
+        log("WAITING_LOCAL_DISCONNECT", { sessionId: w.sessionId, generation });
+        void (async () => {
+          try {
+            await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/local_disconnect_required`, workerBody({ reason: "already_logged_on" }));
+          } catch (e) { log("LOCAL_DISCONNECT_REQUIRED_FAILED", { error: e.message }); }
+        })();
+        return;
+      }
       if (classifyFatal(message?.reason)) w.fatalGeneration = generation;
     });
     client.on("end", (reason) => {
@@ -830,6 +923,10 @@ export function createWorker(config, deps = {}) {
       stopTimer("heartbeat");
       log("CONNECTION_ENDED", { reason: String(reason ?? "unknown").slice(0, 200), generation });
       if (w.stopped) return;
+      if (w.waitingForLocalDisconnect) {
+        startWaitingForLocalDisconnect();
+        return;
+      }
       const fatal = w.fatalGeneration === generation || classifyFatal(reason);
       if (w.sessionId && w.needsVerification && !w.positionResolved) {
         if (fatal) {
@@ -845,14 +942,32 @@ export function createWorker(config, deps = {}) {
       scheduleReconnect();
     });
 
+    // Authentication resolved (cached session or browser-approved code).
+    client.on("session", () => {
+      if (!alive()) return;
+      if (w.authPending) {
+        w.authPending = false;
+        stopTimer("authWait");
+        log("WORKER_AUTHENTICATED", { username: client.username, uuid: client.uuid });
+        if (w.sessionId) {
+          void backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/auth_ok`, workerBody())
+            .catch((e) => log("AUTH_OK_REPORT_FAILED", { error: e.message }));
+        }
+      }
+    });
+
     stopTimer("play");
-    w.timers.play = setTimeout(() => {
-      if (alive() && !w.playJoined) {
+    const armPlayTimeout = () => {
+      w.timers.play = setTimeout(() => {
+        if (!alive() || w.playJoined) return;
+        // While the user is approving the browser code, do not kill the login.
+        if (w.authPending) { armPlayTimeout(); return; }
         log("PLAY_TIMEOUT", { generation });
         try { client.end("play_timeout"); } catch {}
-      }
-    }, cfg.playTimeoutMs);
-    w.timers.play.unref?.();
+      }, cfg.playTimeoutMs);
+      w.timers.play.unref?.();
+    };
+    armPlayTimeout();
   }
   w.connectToServer = connectToServer;
 
@@ -865,6 +980,8 @@ export function createWorker(config, deps = {}) {
     w.needsVerification = true;
     w.handoffFailed = false;
     w.sessionReleased = false;
+    w.authPending = false;
+    w.waitingForLocalDisconnect = false;
     w.positionResolved = false;
     w.positionVerified = false;
     w.correctionAttempted = false;
@@ -1017,27 +1134,14 @@ export function createWorker(config, deps = {}) {
       }
     }, Math.max(5000, Math.min(30000, cfg.checkTimeoutInterval)));
     w.timers.watchdog.unref?.();
-    // Microsoft device-code flow: authenticate BEFORE polling so the one-time
-    // browser code appears in the logs immediately (no handoff needed first).
-    // Non-blocking on failure: connect attempts will retry the same flow.
-    if (cfg.auth === "microsoft") {
-      try {
-        const { Authflow } = await import("prismarine-auth");
-        const flow = new Authflow(cfg.username, cfg.profilesFolder, undefined, (data) => {
-          log("DEVICE_CODE_REQUIRED", {
-            verificationUri: data.verification_uri,
-            userCode: data.user_code,
-            message: data.message,
-            expiresInSeconds: data.expires_in,
-          });
-          console.log(`[worker] DEVICE LOGIN: open ${data.verification_uri} and enter code ${data.user_code}`);
-        });
-        const res = await flow.getMinecraftJavaToken({ fetchProfile: true });
-        log("MICROSOFT_AUTH_OK", { username: res.profile.name, uuid: res.profile.id });
-      } catch (e) {
-        log("MICROSOFT_AUTH_FAILED_AT_STARTUP", { error: String(e?.message || e).slice(0, 300) });
-      }
-    }
+    // Microsoft auth is on-demand: it starts when a handoff is claimed
+    // (see onMsaCode relay in connectToServer). No blocking startup login,
+    // so polling/recall checks begin immediately after boot.
+    stopTimer("sessionCheck");
+    w.timers.sessionCheck = setInterval(() => {
+      if (w.sessionId && w.playJoined && !w.stopped) void checkSessionReleased();
+    }, 3000);
+    w.timers.sessionCheck.unref?.();
     const recovered = await recoverFromState();
     if (!recovered) void pollOnce();
     log("WORKER_STARTED", { host: cfg.host, port: cfg.port, auth: cfg.auth, recovered });

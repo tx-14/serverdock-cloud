@@ -23,6 +23,7 @@ public final class DockConfig {
     private String backendUrl = "";
     private String cloudToken = "";
     private String cloudClientId = "";
+    private String workerHealthUrl = "https://serverdock-cloud-worker.onrender.com/health";
 
     public DockConfig(Path path) {
         this.path = path;
@@ -47,6 +48,10 @@ public final class DockConfig {
 
     public String cloudClientId() {
         return this.cloudClientId;
+    }
+
+    public String workerHealthUrl() {
+        return this.workerHealthUrl;
     }
 
     public void assignClientId(String clientId) throws IOException {
@@ -75,6 +80,8 @@ public final class DockConfig {
         this.backendUrl = properties.getProperty("backendUrl", "").trim();
         this.cloudToken = properties.getProperty("cloudToken", "").trim();
         this.cloudClientId = properties.getProperty("cloudClientId", "").trim();
+        String whu = properties.getProperty("workerHealthUrl", "").trim();
+        if (!whu.isBlank()) this.workerHealthUrl = whu;
     }
 
     public void save(int value) throws IOException {
@@ -96,6 +103,7 @@ public final class DockConfig {
             properties.setProperty("backendUrl", url);
             properties.setProperty("cloudToken", token);
             properties.setProperty("cloudClientId", clientId);
+            properties.setProperty("workerHealthUrl", this.workerHealthUrl);
             StringWriter buffer = new StringWriter();
             properties.store(buffer, "ServerDock settings. cloudToken is a local secret - do not share this file.");
             Files.writeString((Path)temporary, buffer.toString(), StandardCharsets.UTF_8, (OpenOption[])new OpenOption[0]);

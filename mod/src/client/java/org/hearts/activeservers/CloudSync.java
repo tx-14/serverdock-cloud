@@ -1,5 +1,9 @@
 package org.hearts.activeservers;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -139,6 +143,43 @@ public final class CloudSync {
             return handler.getServerInfo().name;
         }
         return "Unknown Server";
+    }
+
+    private static String normalizeAddress(String address) {
+        String v = address == null ? "" : address.trim().toLowerCase(java.util.Locale.ROOT);
+        return v.endsWith(":25565") ? v.substring(0, v.length() - 6) : v;
+    }
+
+    /**
+     * Reclaim: when the local player connects to a server that a cloud worker
+     * currently holds, ask the worker (via backend resume) to leave so the
+     * local client can take the slot. Fire-and-forget on the sync executor.
+     */
+    public static void requestResumeForAddress(String address) {
+        if (!enabled() || address == null || address.isBlank()) return;
+        final String target = normalizeAddress(address);
+        enqueue(() -> {
+            try {
+                String resp = send("GET", "/api/v1/sessions?clientId=" + clientId(), null);
+                JsonElement parsed = JsonParser.parseString(resp);
+                if (!parsed.isJsonArray()) return;
+                JsonArray sessions = parsed.getAsJsonArray();
+                for (JsonElement el : sessions) {
+                    JsonObject s = el.getAsJsonObject();
+                    if (!s.has("serverAddress") || !s.has("status") || !s.has("id")) continue;
+                    if (!normalizeAddress(s.get("serverAddress").getAsString()).equals(target)) continue;
+                    String status = s.get("status").getAsString();
+                    if (status.equals("cloud_active") || status.equals("remote_verified") || status.equals("remote_established")) {
+                        String id = s.get("id").getAsString();
+                        send("POST", "/api/v1/sessions/" + id + "/resume",
+                                jsonObject("clientId", clientId()));
+                        ActiveServers.LOGGER.info("Cloud reclaim requested for {} (worker will leave)", address);
+                    }
+                }
+            } catch (Exception ex) {
+                ActiveServers.LOGGER.warn("Cloud reclaim check failed: {}", ex.getMessage());
+            }
+        });
     }
 
     private static void enqueue(Runnable task) {

@@ -12,6 +12,9 @@ const HANDOFF_STATES = [
   "remote_established",
   "remote_verified",
   "remote_verified_position_mismatch",
+  "auth_pending",
+  "waiting_local_disconnect",
+  "awaiting_worker",
   "local_disconnected",
   "cloud_active",
   "handoff_failed",
@@ -117,6 +120,9 @@ const STATUS_RANK = {
   parked: 0,
   connected: 1,
   handoff_preparing: 2,
+  auth_pending: 3,
+  waiting_local_disconnect: 3,
+  awaiting_worker: 3,
   remote_authenticating: 3,
   remote_established: 4,
   remote_verified: 6,
@@ -302,6 +308,7 @@ export function createApp({ token, dataFile } = {}) {
           claimId: null,
           claimExpiresAt: null,
           verification: null,
+          authPending: null,
           lastWorkerHeartbeatAt: null,
         };
         store.put(session);
@@ -440,6 +447,7 @@ export function createApp({ token, dataFile } = {}) {
         s.claimId = null;
         s.claimExpiresAt = null;
         s.verification = null;
+        s.authPending = null;
         s.positionVerified = false;
         s.identityVerified = false;
         s.lastError = null;
@@ -458,7 +466,7 @@ export function createApp({ token, dataFile } = {}) {
         if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
         if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
         if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
-        if (s.status !== "handoff_preparing" && s.status !== "remote_authenticating") {
+        if (!["handoff_preparing", "remote_authenticating", "awaiting_worker"].includes(s.status)) {
           return sendError(res, 400, "invalid_state", "session not awaiting worker");
         }
         const now = new Date().toISOString();
@@ -558,6 +566,90 @@ export function createApp({ token, dataFile } = {}) {
         s.status = "handoff_failed";
         s.lastError = String(body.error ?? "unknown");
         s.updatedAt = now;
+        store.put(s);
+        return sendJson(res, 200, s);
+      }
+
+      // AUTH DEVICE-CODE RELAY: worker publishes the one-time Microsoft code
+      // for the owning mod client, which displays it and opens the browser.
+      if (req.method === "POST" && action === "handoff" && parts[5] === "auth_code") {
+        const body = await readBody(req).catch(() => ({}));
+        const clientId = String(body.clientId ?? "");
+        const workerId = body.workerId !== undefined ? String(body.workerId) : null;
+        const claimId = body.claimId !== undefined ? String(body.claimId) : null;
+        const s = store.get(id);
+        if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
+        if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
+        const userCode = String(body.userCode ?? "").slice(0, 32);
+        const verificationUri = String(body.verificationUri ?? "https://www.microsoft.com/link").slice(0, 300);
+        if (!/^[A-Z0-9-]{4,32}$/i.test(userCode)) return sendError(res, 400, "validation", "userCode is invalid");
+        if (!/^https:\/\//.test(verificationUri)) return sendError(res, 400, "validation", "verificationUri must be https");
+        const expiresIn = Math.min(900, Math.max(60, parseInt(body.expiresInSeconds ?? 900, 10) || 900));
+        const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+        s.authPending = { verificationUri, userCode, expiresAt };
+        if (s.status === "remote_authenticating" || s.status === "handoff_preparing") s.status = "auth_pending";
+        s.updatedAt = new Date().toISOString();
+        store.put(s);
+        return sendJson(res, 200, { ok: true, expiresAt });
+      }
+
+      if (req.method === "GET" && action === "handoff" && parts[5] === "auth_code") {
+        const s = ownSession(req, url, id);
+        if (!s) return sendError(res, 404, "not_found", "session not found");
+        if (!s.authPending || new Date(s.authPending.expiresAt) <= new Date()) {
+          return sendJson(res, 200, { pending: false });
+        }
+        return sendJson(res, 200, { pending: true, ...s.authPending });
+      }
+
+      if (req.method === "POST" && action === "handoff" && parts[5] === "auth_ok") {
+        const body = await readBody(req).catch(() => ({}));
+        const clientId = String(body.clientId ?? "");
+        const workerId = body.workerId !== undefined ? String(body.workerId) : null;
+        const claimId = body.claimId !== undefined ? String(body.claimId) : null;
+        const s = store.get(id);
+        if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
+        if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
+        s.authPending = null;
+        if (s.status === "auth_pending") s.status = "remote_authenticating";
+        s.updatedAt = new Date().toISOString();
+        store.put(s);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // SEQUENTIAL TAKEOVER: worker reports the server rejected its duplicate
+      // login; the owning mod then disconnects itself and signals the worker.
+      if (req.method === "POST" && action === "handoff" && parts[5] === "local_disconnect_required") {
+        const body = await readBody(req).catch(() => ({}));
+        const clientId = String(body.clientId ?? "");
+        const workerId = body.workerId !== undefined ? String(body.workerId) : null;
+        const claimId = body.claimId !== undefined ? String(body.claimId) : null;
+        const s = store.get(id);
+        if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
+        if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
+        if (!["handoff_preparing", "remote_authenticating", "auth_pending"].includes(s.status)) {
+          return sendError(res, 400, "invalid_state", "session not awaiting worker login");
+        }
+        s.status = "waiting_local_disconnect";
+        s.lastError = String(body.reason ?? "already_logged_on").slice(0, 200);
+        s.updatedAt = new Date().toISOString();
+        store.put(s);
+        return sendJson(res, 200, s);
+      }
+
+      if (req.method === "POST" && action === "handoff" && parts[5] === "local_disconnected") {
+        const body = await readBody(req).catch(() => ({}));
+        const clientId = String(body.clientId ?? "");
+        const s = store.get(id);
+        if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (s.status !== "waiting_local_disconnect") {
+          return sendError(res, 400, "invalid_state", "session not waiting for local disconnect");
+        }
+        s.status = "awaiting_worker";
+        s.updatedAt = new Date().toISOString();
         store.put(s);
         return sendJson(res, 200, s);
       }

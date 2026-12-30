@@ -259,6 +259,74 @@ test("worker pending without serverAddress returns any pending handoff", async (
   assert.equal(pending.json.session.serverAddress, "anywhere.example.net");
 });
 
+test("auth code relay: worker publishes, owner reads, wrong worker rejected", async () => {
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", origin: "local" },
+  });
+  const id = reg.json.id;
+  await call("POST", `/api/v1/sessions/${id}/handoff/start`, { token: TOKEN, body: { clientId: "desktop-1" } });
+  const claim = await call("POST", `/api/v1/sessions/${id}/handoff/claim`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1" },
+  });
+  assert.equal(claim.status, 200);
+
+  const pub = await call("POST", `/api/v1/sessions/${id}/handoff/auth_code`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1", workerId: "worker-1", claimId: claim.json.claimId, userCode: "ABCD1234", verificationUri: "https://www.microsoft.com/link", expiresInSeconds: 900 },
+  });
+  assert.equal(pub.status, 200);
+
+  const got = await call("GET", `/api/v1/sessions/${id}/handoff/auth_code?clientId=desktop-1`, { token: TOKEN });
+  assert.equal(got.status, 200);
+  assert.equal(got.json.pending, true);
+  assert.equal(got.json.userCode, "ABCD1234");
+
+  const wrong = await call("POST", `/api/v1/sessions/${id}/handoff/auth_code`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1", workerId: "worker-2", userCode: "ZZZZ9999", verificationUri: "https://www.microsoft.com/link" },
+  });
+  assert.equal(wrong.status, 403);
+
+  const ok = await call("POST", `/api/v1/sessions/${id}/handoff/auth_ok`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1", claimId: claim.json.claimId },
+  });
+  assert.equal(ok.status, 200);
+  const cleared = await call("GET", `/api/v1/sessions/${id}/handoff/auth_code?clientId=desktop-1`, { token: TOKEN });
+  assert.equal(cleared.json.pending, false);
+});
+
+test("sequential takeover: waiting_local_disconnect -> awaiting_worker", async () => {
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", origin: "local" },
+  });
+  const id = reg.json.id;
+  await call("POST", `/api/v1/sessions/${id}/handoff/start`, { token: TOKEN, body: { clientId: "desktop-1" } });
+  const claim = await call("POST", `/api/v1/sessions/${id}/handoff/claim`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1" },
+  });
+
+  const need = await call("POST", `/api/v1/sessions/${id}/handoff/local_disconnect_required`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1", claimId: claim.json.claimId, reason: "already_logged_on" },
+  });
+  assert.equal(need.status, 200);
+  assert.equal(need.json.status, "waiting_local_disconnect");
+
+  const done = await call("POST", `/api/v1/sessions/${id}/handoff/local_disconnected`, {
+    token: TOKEN, body: { clientId: "desktop-1" },
+  });
+  assert.equal(done.status, 200);
+  assert.equal(done.json.status, "awaiting_worker");
+
+  // worker_ready is accepted from awaiting_worker (sequential rejoin).
+  const ready = await call("POST", `/api/v1/sessions/${id}/handoff/worker_ready`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1", claimId: claim.json.claimId },
+  });
+  assert.equal(ready.status, 200);
+  assert.equal(ready.json.status, "remote_established");
+});
+
 test("handoff fail endpoint", async () => {
   const reg = await call("POST", "/api/v1/sessions/register", {
     token: TOKEN,

@@ -71,6 +71,9 @@ public abstract class PauseMenuMixin extends Screen {
             case FAILED -> "Failed: " + HandoffManager.getLastError();
             default -> "";
         };
+        if (state == HandoffManager.State.WAITING_WORKER && !HandoffManager.getAuthUserCode().isBlank()) {
+            statusText = "Enter code " + HandoffManager.getAuthUserCode() + " at microsoft.com/link";
+        }
         int color = switch (state) {
             case COMPLETING -> 0x55FF55;
             case FAILED -> 0xFF5555;

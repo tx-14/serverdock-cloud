@@ -354,3 +354,110 @@ test("handoff: identity mismatch is rejected", { timeout: 30000 }, async () => {
     backend.server.close();
   }
 });
+
+test("handoff: already-logged-on rejection waits for local disconnect then rejoins and verifies", { timeout: 30000 }, async () => {
+  const username = "Steve";
+  const playerState = {
+    uuid: "123e4567-e89b-12d3-a456-426614174000",
+    username,
+    serverAddress: "mc.example.net:25565",
+    dimension: "minecraft:overworld",
+    x: 100, y: 64, z: 200, yaw: 90, pitch: 0,
+    health: 20, foodLevel: 20, gameMode: "survival",
+  };
+  const { backend, base, call, sessionId } = await setupBackendSession(
+    { host: "mc.example.net", port: 25565 }, playerState,
+  );
+  const clients = [];
+  const worker = createWorker(workerConfig(base, { waitingPollMs: 100 }), {
+    createClient: () => {
+      const c = new FakeClient({ uuid: offlineUuid(username), username });
+      clients.push(c);
+      return c;
+    },
+  });
+  try {
+    await worker.pollOnce();
+    assert.equal(clients.length, 1);
+    clients[0].emit("disconnect", { reason: JSON.stringify({ text: "You are already logged on to this server." }) });
+    clients[0].end("socketClosed");
+
+    const waiting = await waitFor(async () => {
+      const s = backend.store.get(sessionId);
+      return s?.status === "waiting_local_disconnect" ? s : null;
+    });
+    assert.ok(waiting);
+
+    const signalled = await call("POST", `/api/v1/sessions/${sessionId}/handoff/local_disconnected`, { clientId: "desktop-1" });
+    assert.equal(signalled.status, 200);
+
+    await waitFor(async () => clients.length >= 2);
+    const second = clients[1];
+    second.emit("login", { worldState: { name: "minecraft:overworld", gamemode: "survival" } });
+    second.emit("state", "play");
+    second.emit("position", { teleportId: 5, x: 100, y: 64, z: 200, yaw: 90, pitch: 0, flags: {} });
+
+    const verified = await waitFor(async () => {
+      const s = backend.store.get(sessionId);
+      return s?.status === "remote_verified" ? s : null;
+    });
+    assert.equal(verified.verification.positionPreserved, true);
+  } finally {
+    await worker.stop();
+    backend.server.close();
+  }
+});
+
+test("microsoft device code is relayed to backend for the mod to display", { timeout: 30000 }, async () => {
+  const username = "Steve";
+  const playerState = {
+    uuid: "123e4567-e89b-12d3-a456-426614174000",
+    username,
+    serverAddress: "mc.example.net:25565",
+    dimension: "minecraft:overworld",
+    x: 100, y: 64, z: 200, yaw: 90, pitch: 0,
+    health: 20, foodLevel: 20, gameMode: "survival",
+  };
+  const { backend, base, call, sessionId } = await setupBackendSession(
+    { host: "mc.example.net", port: 25565 }, playerState,
+  );
+  const clients = [];
+  let capturedOptions = null;
+  const profilesDir = fs.mkdtempSync(path.join(os.tmpdir(), "sd-worker-auth-"));
+  const worker = createWorker(
+    workerConfig(base, { auth: "microsoft", refreshToken: "test-refresh-token", profilesFolder: profilesDir }),
+    {
+      createClient: (opts) => {
+        capturedOptions = opts;
+        const c = new FakeClient({ uuid: offlineUuid(username), username });
+        clients.push(c);
+        return c;
+      },
+    },
+  );
+  try {
+    await worker.pollOnce();
+    assert.equal(typeof capturedOptions.onMsaCode, "function");
+    await capturedOptions.onMsaCode({
+      verification_uri: "https://www.microsoft.com/link",
+      user_code: "ABCD1234",
+      expires_in: 900,
+    });
+
+    const got = await call("GET", `/api/v1/sessions/${sessionId}/handoff/auth_code?clientId=desktop-1`);
+    assert.equal(got.status, 200);
+    assert.equal(got.json.pending, true);
+    assert.equal(got.json.userCode, "ABCD1234");
+
+    clients[0].emit("session", {});
+    const cleared = await waitFor(async () => {
+      const s = backend.store.get(sessionId);
+      return s && s.authPending === null ? s : null;
+    });
+    assert.ok(cleared);
+  } finally {
+    await worker.stop();
+    backend.server.close();
+    fs.rmSync(profilesDir, { recursive: true, force: true });
+  }
+});
