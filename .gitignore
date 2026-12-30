@@ -11,3 +11,9 @@ worker/.refresh-token.txt
 worker/worker-profiles/
 worker/worker.lock
 worker/worker-state.json
+
+worker/test-output*.txt
+worker/.refresh-token.txt
+worker/worker.lock
+worker/worker-state.json
+worker/worker-profiles/
