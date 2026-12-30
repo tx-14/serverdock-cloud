@@ -750,6 +750,13 @@ export function createWorker(config, deps = {}) {
       log("KICKED", { reason: sanitizeForLog(String(reason).slice(0, 300)), generation });
       if (classifyFatal(reason)) w.fatalGeneration = generation;
     });
+    // Login-state disconnect packet (e.g. outdated version / maintenance /
+    // anti-bot rejection) — fires before PLAY, unlike "kicked".
+    client.on("disconnect", (message) => {
+      if (!alive()) return;
+      log("LOGIN_DISCONNECT", { reason: sanitizeForLog(String(message?.reason ?? message).slice(0, 400)), generation, state: client.state });
+      if (classifyFatal(message?.reason)) w.fatalGeneration = generation;
+    });
     client.on("end", (reason) => {
       if (generation !== w.generation || w.client !== client) return;
       w.connectInFlight = false;
