@@ -14,7 +14,7 @@
 |-----------|--------|
 | Backend (Render Free) | ✅ Deployed & healthy (pre-existing service; new handoff code not yet redeployed) |
 | Backend Tests | ✅ 11/11 pass (local) |
-| Worker (minecraft-protocol) | ✅ Built & tested (offline-mode + fake-client position/identity tests) |
+| Worker (minecraft-protocol) | ✅ Deployed on Render Free **Web Service** (`serverdock-cloud-worker`, `/health` OK, state=POLLING) — spins down when idle like other free web services |
 | Worker Tests | ✅ 8/8 pass (local) |
 | Fabric Mod | ✅ Builds successfully |
 | Mod Handoff Integration | ✅ Implemented (main-thread capture, identity/position verify gate, `/complete` call) |
@@ -353,9 +353,13 @@ JAR: mod/build/libs/serverdock-cloud-1.0.0-beta.8-cloud.1.jar (76,133 bytes)
    attempt); servers that force lobby on join will fail verification by design.
 4. **Correction acceptance** — if the server never echoes a position packet
    after a valid correction, the worker reports unconfirmed rather than success.
-5. **Worker hosting** — cannot run continuously on Render Free (no background
-   workers; web services sleep). Needs Oracle Cloud Always Free ARM or a
-   self-hosted/supervised process. Not deployed by this pass.
+5. **Worker hosting (updated 2026-12-30)** — deployed as a Render Free **Web
+   Service** (`srv-dcqc7jqjnfac73f1mba0`, https://serverdock-cloud-worker.onrender.com/health
+   returns ok/POLLING; env: per-session target address, offline auth, lock/state
+   disabled). It will spin down after idle periods like any free web service and
+   wakes on inbound HTTP; continuous presence still needs paid/always-on hosting
+   (Oracle Cloud Free ARM or self-hosted). No Minecraft server was contacted yet
+   because no handoff session exists and offline auth cannot join premium servers.
 6. **GitHub keep-alive** — `.github/workflows/keep-alive.yml` is syntactically a
    standard 8-minute `GET /health` cron with concurrency guard, but it is
    **not pushed**: the GitHub token lacks the `workflow` scope and `.gitignore`
