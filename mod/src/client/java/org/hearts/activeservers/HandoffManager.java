@@ -247,17 +247,30 @@ public final class HandoffManager {
             if (code.isBlank() || code.equals(authUserCode)) return;
             authUserCode = code;
             authVerificationUri = uri;
-            ActiveServers.LOGGER.info("Microsoft sign-in code {} at {}", code, uri);
+            // Open the link WITH the code prefilled (?otc=...) so the browser
+            // lands directly on the approval screen — the bare link shows an
+            // empty page and the code (only in game chat, hidden behind the
+            // pause menu) never reaches the user.
+            String openUri = uri;
+            if (json.has("verificationUriComplete")
+                    && json.get("verificationUriComplete").isJsonPrimitive()
+                    && !json.get("verificationUriComplete").getAsString().isBlank()) {
+                openUri = json.get("verificationUriComplete").getAsString();
+            } else if (!uri.contains("otc=")) {
+                openUri = uri + (uri.contains("?") ? "&" : "?") + "otc=" + code;
+            }
+            final String signInUri = openUri;
+            ActiveServers.LOGGER.info("Microsoft sign-in code {} at {}", code, signInUri);
             MinecraftClient client = MinecraftClient.getInstance();
             client.execute(() -> {
                 try {
-                    Util.getOperatingSystem().open(uri);
+                    Util.getOperatingSystem().open(signInUri);
                 } catch (Exception ex) {
                     ActiveServers.LOGGER.warn("Could not open browser for sign-in: {}", ex.getMessage());
                 }
                 if (client.player != null) {
                     client.player.sendMessage(net.minecraft.text.Text.literal(
-                            "ServerDock: sign in at " + uri + " with code " + code), false);
+                            "ServerDock: browser opened with code " + code + " prefilled - approve it there."), false);
                 }
             });
         } catch (Exception ex) {
@@ -279,9 +292,29 @@ public final class HandoffManager {
                 return false;
             }
             Thread.sleep(1000);
-            String resp = send(backendUrl, "GET", "/api/v1/sessions/" + sessionId + "?clientId=" + clientId, null, token);
+            String resp;
+            try {
+                resp = send(backendUrl, "GET", "/api/v1/sessions/" + sessionId + "?clientId=" + clientId, null, token);
+            } catch (IOException ex) {
+                // One timed-out poll (Render free-tier hiccup / cold start) must
+                // not kill the whole handoff — log and keep polling.
+                ActiveServers.LOGGER.warn("Handoff poll failed, retrying: {}", ex.getMessage());
+                Thread.sleep(2000);
+                continue;
+            }
             JsonObject json = GSON.fromJson(resp, JsonObject.class);
             String status = json.get("status").getAsString();
+
+            // Device-code relay: react to authPending on the session itself,
+            // regardless of the exact status string, so the code/browser
+            // prompt can never be missed by a status mismatch.
+            if (json.has("authPending") && json.get("authPending").isJsonObject()) {
+                JsonObject pending = json.getAsJsonObject("authPending");
+                if (pending.has("userCode")
+                        && !pending.get("userCode").getAsString().equals(authUserCode)) {
+                    fetchAuthCode(backendUrl, token, clientId);
+                }
+            }
 
             // While waiting on the user (browser approval / local disconnect),
             // keep extending the deadline so approval time is not a timeout.
@@ -398,7 +431,9 @@ public final class HandoffManager {
     private static String send(String baseUrl, String method, String path, JsonObject body, String token) throws IOException, InterruptedException {
         String url = baseUrl.replaceAll("/+$", "") + path;
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
-                .timeout(Duration.ofSeconds(15))
+                // 30s: Render free-tier services can take ~50s to wake; a single
+                // short timeout used to abort the whole handoff.
+                .timeout(Duration.ofSeconds(30))
                 .header("Authorization", "Bearer " + token)
                 .header("Accept", "application/json");
         if ("POST".equals(method)) {
@@ -409,11 +444,21 @@ public final class HandoffManager {
         } else {
             builder.GET();
         }
-        HttpResponse<String> response = HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() >= 400) {
-            throw new IOException("HTTP " + response.statusCode() + ": " + response.body());
+        HttpRequest request = builder.build();
+        IOException last = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() >= 400) {
+                    throw new IOException("HTTP " + response.statusCode() + ": " + response.body());
+                }
+                return response.body();
+            } catch (IOException ex) {
+                last = ex;
+                if (attempt == 0) Thread.sleep(3000);
+            }
         }
-        return response.body();
+        throw last;
     }
 
     /** Player state serializable to JSON for handoff. */

@@ -745,11 +745,15 @@ export function createWorker(config, deps = {}) {
         w.authPending = true;
         const verificationUri = data.verification_uri || "https://www.microsoft.com/link";
         const userCode = data.user_code || "";
-        log("DEVICE_CODE_REQUIRED", { verificationUri, userCode, expiresInSeconds: data.expires_in, sessionId: w.sessionId });
+        // Open the link WITH the code prefilled (?otc=) — opening the bare
+        // link leaves the user staring at an empty code field in the browser.
+        const verificationUriComplete = data.verification_uri_complete ||
+          (userCode ? `${verificationUri}${verificationUri.includes("?") ? "&" : "?"}otc=${encodeURIComponent(userCode)}` : verificationUri);
+        log("DEVICE_CODE_REQUIRED", { verificationUri, verificationUriComplete, userCode, expiresInSeconds: data.expires_in, sessionId: w.sessionId });
         if (w.sessionId) {
           try {
             await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/auth_code`, workerBody({
-              verificationUri, userCode, expiresInSeconds: data.expires_in,
+              verificationUri, verificationUriComplete, userCode, expiresInSeconds: data.expires_in,
             }));
           } catch (e) { log("AUTH_CODE_RELAY_FAILED", { error: e.message }); }
         }

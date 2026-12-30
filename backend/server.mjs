@@ -583,11 +583,19 @@ export function createApp({ token, dataFile } = {}) {
         if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
         const userCode = String(body.userCode ?? "").slice(0, 32);
         const verificationUri = String(body.verificationUri ?? "https://www.microsoft.com/link").slice(0, 300);
+        // Link with the code prefilled (?otc=...). Fall back to building it
+        // here so older workers still deliver a working browser URL.
+        let verificationUriComplete = String(body.verificationUriComplete ?? "").slice(0, 300);
+        if (!/^https:\/\//.test(verificationUriComplete)) {
+          verificationUriComplete = userCode
+            ? `${verificationUri}${verificationUri.includes("?") ? "&" : "?"}otc=${encodeURIComponent(userCode)}`
+            : verificationUri;
+        }
         if (!/^[A-Z0-9-]{4,32}$/i.test(userCode)) return sendError(res, 400, "validation", "userCode is invalid");
         if (!/^https:\/\//.test(verificationUri)) return sendError(res, 400, "validation", "verificationUri must be https");
         const expiresIn = Math.min(900, Math.max(60, parseInt(body.expiresInSeconds ?? 900, 10) || 900));
         const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
-        s.authPending = { verificationUri, userCode, expiresAt };
+        s.authPending = { verificationUri, verificationUriComplete, userCode, expiresAt };
         if (s.status === "remote_authenticating" || s.status === "handoff_preparing") s.status = "auth_pending";
         s.updatedAt = new Date().toISOString();
         store.put(s);

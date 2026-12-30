@@ -448,6 +448,8 @@ test("microsoft device code is relayed to backend for the mod to display", { tim
     assert.equal(got.status, 200);
     assert.equal(got.json.pending, true);
     assert.equal(got.json.userCode, "ABCD1234");
+    // Browser link must carry the code prefilled (?otc=...), not the bare page.
+    assert.equal(got.json.verificationUriComplete, "https://www.microsoft.com/link?otc=ABCD1234");
 
     clients[0].emit("session", {});
     const cleared = await waitFor(async () => {

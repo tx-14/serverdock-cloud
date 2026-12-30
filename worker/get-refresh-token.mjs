@@ -15,7 +15,8 @@ const authflow = new Authflow(LABEL, profilesFolder, {
   authTitle: Titles.MinecraftNintendoSwitch,
 }, (data) => {
   console.log("DEVICE_CODE:" + data.user_code);
-  console.log("DEVICE_URL:" + (data.verification_uri || "https://www.microsoft.com/link"));
+  const base = data.verification_uri || "https://www.microsoft.com/link";
+  console.log("DEVICE_URL:" + (data.verification_uri_complete || `${base}${base.includes("?") ? "&" : "?"}otc=${data.user_code}`));
   console.log("DEVICE_MESSAGE:" + String(data.message || "").replace(/\s+/g, " ").slice(0, 300));
 });
 
