@@ -218,6 +218,36 @@ test("handoff: matching server position verifies with zero correction packets", 
   }
 });
 
+test("configuration: add_resource_pack is answered accepted then successfully loaded", { timeout: 30000 }, async () => {
+  const username = "Steve";
+  const playerState = {
+    uuid: "123e4567-e89b-12d3-a456-426614174000",
+    username,
+    serverAddress: "mc.example.net:25565",
+    dimension: "minecraft:overworld",
+    x: 100, y: 64, z: 200, yaw: 90, pitch: 0,
+    health: 20, foodLevel: 20, gameMode: "survival",
+  };
+  const { backend, base } = await setupBackendSession(
+    { host: "mc.example.net", port: 25565 }, playerState,
+  );
+  const fake = new FakeClient({ uuid: offlineUuid(username), username });
+  const worker = createWorker(workerConfig(base), { createClient: () => fake });
+  try {
+    await worker.pollOnce();
+    fake.emit("state", "configuration");
+    fake.emit("add_resource_pack", { uuid: "11111111-2222-3333-4444-555555555555", url: "https://example.invalid/pack.zip", hash: "abc", forced: true, promptMessage: null });
+    const receives = fake.writes.filter((x) => x.name === "resource_pack_receive");
+    assert.equal(receives.length, 2);
+    assert.equal(receives[0].params.result, 3);
+    assert.equal(receives[1].params.result, 0);
+    assert.equal(receives[0].params.uuid, "11111111-2222-3333-4444-555555555555");
+  } finally {
+    await worker.stop();
+    backend.server.close();
+  }
+});
+
 test("handoff: spawn mismatch gets exactly one correction and verifies on authoritative packet", { timeout: 30000 }, async () => {
   const username = "Steve";
   const playerState = {

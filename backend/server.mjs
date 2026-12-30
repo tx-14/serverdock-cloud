@@ -110,6 +110,29 @@ function validateHandoffState(status) {
   return HANDOFF_STATES.includes(status);
 }
 
+// Monotonic handoff progression for heartbeats: a late heartbeat must never
+// drag the session backwards (e.g. remote_established -> remote_authenticating).
+const STATUS_RANK = {
+  local_connected: 0,
+  parked: 0,
+  connected: 1,
+  handoff_preparing: 2,
+  remote_authenticating: 3,
+  remote_established: 4,
+  remote_verified: 6,
+  remote_verified_position_mismatch: 5,
+  cloud_active: 7,
+};
+function heartbeatStatusAllowed(current, incoming) {
+  if (!validateHandoffState(incoming)) return false;
+  // Terminal/explicit states always win.
+  if (["disconnected", "disconnect_requested", "resume_requested", "handoff_failed", "local_disconnected"].includes(incoming)) return true;
+  const cur = STATUS_RANK[current];
+  const inc = STATUS_RANK[incoming];
+  if (cur === undefined || inc === undefined) return true;
+  return inc >= cur;
+}
+
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const USERNAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const DIMENSION_RE = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
@@ -322,7 +345,7 @@ export function createApp({ token, dataFile } = {}) {
         if (action === "heartbeat") {
           s.lastHeartbeatAt = now;
           s.lastWorkerHeartbeatAt = now;
-          if (typeof body.status === "string" && body.status && validateHandoffState(body.status)) s.status = body.status.slice(0, 32);
+          if (typeof body.status === "string" && body.status && heartbeatStatusAllowed(s.status, body.status)) s.status = body.status.slice(0, 32);
           // Renew an active claim so a healthy worker is never displaced mid-session.
           if (s.claimId && (!claimId || s.claimId === claimId)) {
             s.claimExpiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();

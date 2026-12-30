@@ -259,6 +259,7 @@ export function createWorker(config, deps = {}) {
     reconnectAttempt: 0,
     fatalGeneration: -1,
     handoffFailed: false,
+    sessionReleased: false,
     timers: { poll: null, heartbeat: null, reconnect: null, play: null, settle: null, verifyTimeout: null, correction: null, watchdog: null },
     pollInFlight: false,
     connectInFlight: false,
@@ -301,6 +302,32 @@ export function createWorker(config, deps = {}) {
 
   async function heartbeat(status, extra = {}) {
     if (!w.sessionId) return;
+    // Session-liveness check: if the owner deleted the session or requested
+    // disconnect/resume in the backend, release the server slot gracefully
+    // so the local player can reclaim it (instead of lingering forever).
+    try {
+      const current = await backendRequest("GET", `/api/v1/sessions/${w.sessionId}?clientId=${encodeURIComponent(ownerId())}`);
+      if (!current || ["disconnected", "disconnect_requested", "resume_requested", "handoff_failed"].includes(current.status)) {
+        log("BACKEND_SESSION_ENDED_RELEASING", { sessionId: w.sessionId, backendStatus: current?.status ?? "missing" });
+        w.needsVerification = false;
+        w.positionResolved = true;
+        w.sessionReleased = true;
+        clearState();
+        try { w.client?.end("session_released"); } catch {}
+        return;
+      }
+    } catch (e) {
+      if (/HTTP 404/.test(e.message)) {
+        log("BACKEND_SESSION_ENDED_RELEASING", { sessionId: w.sessionId, backendStatus: "missing" });
+        w.needsVerification = false;
+        w.positionResolved = true;
+        w.sessionReleased = true;
+        clearState();
+        try { w.client?.end("session_released"); } catch {}
+        return;
+      }
+      log("SESSION_CHECK_FAILED", { error: e.message });
+    }
     try {
       await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/heartbeat`, workerBody({
         status,
@@ -399,7 +426,11 @@ export function createWorker(config, deps = {}) {
     try {
       await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/worker_ready`, workerBody());
       log("WORKER_READY_SENT", { sessionId: w.sessionId });
-    } catch (e) { log("WORKER_READY_FAILED", { sessionId: w.sessionId, error: e.message }); }
+    } catch (e) {
+      // Allow a later retry (e.g. racing heartbeat) instead of latching failure.
+      w.readyReported = false;
+      log("WORKER_READY_FAILED", { sessionId: w.sessionId, error: e.message });
+    }
   }
 
   function verificationPayload(preserved, reason) {
@@ -424,13 +455,31 @@ export function createWorker(config, deps = {}) {
 
   async function reportVerify() {
     if (!w.sessionId) return;
+    const verifyOnce = () => backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/verify`, workerBody({
+      verification: verificationPayload(true),
+    }));
     try {
-      await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/verify`, workerBody({
-        verification: verificationPayload(true),
-      }));
+      await verifyOnce();
       log("HANDOFF_COMPLETED", { sessionId: w.sessionId, positionVerified: true });
       saveState();
-    } catch (e) { log("VERIFY_FAILED", { sessionId: w.sessionId, error: e.message }); }
+    } catch (e) {
+      // Retry once after (re)sending worker_ready if the backend had not yet
+      // advanced to remote_established when the verify landed (request races).
+      if (/invalid_state/.test(e.message)) {
+        w.readyReported = false;
+        await reportReady();
+        try {
+          await verifyOnce();
+          log("HANDOFF_COMPLETED", { sessionId: w.sessionId, positionVerified: true, retried: true });
+          saveState();
+          return;
+        } catch (e2) {
+          log("VERIFY_FAILED", { sessionId: w.sessionId, error: e2.message });
+          return;
+        }
+      }
+      log("VERIFY_FAILED", { sessionId: w.sessionId, error: e.message });
+    }
   }
 
   async function failHandoff(error, { verification = null, endClient = true } = {}) {
@@ -567,6 +616,7 @@ export function createWorker(config, deps = {}) {
     if (w.stopped || w.timers.reconnect || w.state === WorkerState.SHUTTING_DOWN) return;
     if (w.fatalGeneration === w.generation) return;
     if (w.handoffFailed && !w.sessionId) return;
+    if (w.sessionReleased) return;
     setState(WorkerState.BACKOFF);
     const base = Math.min(cfg.maxReconnectDelayMs, cfg.reconnectBaseMs * 2 ** w.reconnectAttempt);
     const delay = Math.min(cfg.maxReconnectDelayMs, base + Math.random() * 1000);
@@ -665,9 +715,11 @@ export function createWorker(config, deps = {}) {
         try { client.end("identity_mismatch"); } catch {}
         return;
       }
+      // Report ready BEFORE the first heartbeat so a heartbeat can never be
+      // the request that advances (or appears to regress) the backend state.
+      if (w.needsVerification) void reportReady();
       startHeartbeat();
       if (w.needsVerification) {
-        void reportReady();
         setState(WorkerState.POSITION_SYNC);
         stopTimer("verifyTimeout");
         w.timers.verifyTimeout = setTimeout(() => {
@@ -691,6 +743,19 @@ export function createWorker(config, deps = {}) {
         w.fatalGeneration = generation;
         void failHandoff("identity_mismatch", { endClient: false });
         try { client.end("identity_mismatch"); } catch {}
+      }
+    });
+    // Servers that push a resource pack wait in CONFIGURATION until the client
+    // answers; without this the login stalls until play_timeout. Vanilla flow:
+    // Accepted (3) then Successfully Loaded (0). Result is a raw varint enum.
+    client.on("add_resource_pack", (packet) => {
+      if (!alive()) return;
+      log("RESOURCE_PACK_PUSH", { uuid: packet.uuid, forced: packet.forced, generation });
+      try {
+        client.write("resource_pack_receive", { uuid: packet.uuid, result: 3 });
+        client.write("resource_pack_receive", { uuid: packet.uuid, result: 0 });
+      } catch (e) {
+        log("RESOURCE_PACK_RECEIVE_FAILED", { error: e.message });
       }
     });
     client.on("respawn", (packet) => {
@@ -799,6 +864,7 @@ export function createWorker(config, deps = {}) {
     w.handoffDeadline = now() + cfg.handoffTimeoutMs;
     w.needsVerification = true;
     w.handoffFailed = false;
+    w.sessionReleased = false;
     w.positionResolved = false;
     w.positionVerified = false;
     w.correctionAttempted = false;
