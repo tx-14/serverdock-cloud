@@ -944,6 +944,27 @@ export function createWorker(config, deps = {}) {
       }
     }, Math.max(5000, Math.min(30000, cfg.checkTimeoutInterval)));
     w.timers.watchdog.unref?.();
+    // Microsoft device-code flow: authenticate BEFORE polling so the one-time
+    // browser code appears in the logs immediately (no handoff needed first).
+    // Non-blocking on failure: connect attempts will retry the same flow.
+    if (cfg.auth === "microsoft") {
+      try {
+        const { Authflow } = await import("prismarine-auth");
+        const flow = new Authflow(cfg.username, cfg.profilesFolder, undefined, (data) => {
+          log("DEVICE_CODE_REQUIRED", {
+            verificationUri: data.verification_uri,
+            userCode: data.user_code,
+            message: data.message,
+            expiresInSeconds: data.expires_in,
+          });
+          console.log(`[worker] DEVICE LOGIN: open ${data.verification_uri} and enter code ${data.user_code}`);
+        });
+        const res = await flow.getMinecraftJavaToken({ fetchProfile: true });
+        log("MICROSOFT_AUTH_OK", { username: res.profile.name, uuid: res.profile.id });
+      } catch (e) {
+        log("MICROSOFT_AUTH_FAILED_AT_STARTUP", { error: String(e?.message || e).slice(0, 300) });
+      }
+    }
     const recovered = await recoverFromState();
     if (!recovered) void pollOnce();
     log("WORKER_STARTED", { host: cfg.host, port: cfg.port, auth: cfg.auth, recovered });
