@@ -139,6 +139,15 @@ public final class HandoffManager {
             return CompletableFuture.completedFuture(false);
         }
         if (!CloudSync.enabled()) {
+            // Config is normally loaded at startup; retry once in case the
+            // properties file was created/edited while the game was running.
+            try {
+                ActiveServers.CONFIG.load();
+            } catch (Exception ex) {
+                ActiveServers.LOGGER.warn("Could not reload ServerDock settings", ex);
+            }
+        }
+        if (!CloudSync.enabled()) {
             setError("Cloud not configured (backend URL/token missing)");
             return CompletableFuture.completedFuture(false);
         }
