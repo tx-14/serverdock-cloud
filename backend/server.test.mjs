@@ -245,6 +245,20 @@ test("invalid playerState is rejected", async () => {
   assert.equal(bad.status, 400);
 });
 
+test("worker pending without serverAddress returns any pending handoff", async () => {
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "anywhere.example.net", origin: "local" },
+  });
+  const id = reg.json.id;
+  await call("POST", `/api/v1/sessions/${id}/handoff/start`, { token: TOKEN, body: { clientId: "desktop-1" } });
+  const pending = await call("GET", "/api/v1/sessions/worker/pending", { token: TOKEN });
+  assert.equal(pending.status, 200);
+  assert.equal(pending.json.pending, true);
+  assert.equal(pending.json.session.id, id);
+  assert.equal(pending.json.session.serverAddress, "anywhere.example.net");
+});
+
 test("handoff fail endpoint", async () => {
   const reg = await call("POST", "/api/v1/sessions/register", {
     token: TOKEN,

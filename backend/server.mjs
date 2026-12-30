@@ -60,7 +60,7 @@ class Store {
   findPendingHandoff(serverAddress) {
     let changed = false;
     for (const s of this.byId.values()) {
-      if (s.serverAddress !== serverAddress) continue;
+      if (serverAddress && s.serverAddress !== serverAddress) continue;
       const claimExpired = !s.claimExpiresAt || new Date(s.claimExpiresAt) <= new Date();
       if (claimExpired && (s.status === "remote_authenticating" || s.status === "remote_established")) {
         s.status = "handoff_preparing";
@@ -539,11 +539,13 @@ export function createApp({ token, dataFile } = {}) {
         return sendJson(res, 200, s);
       }
 
-      // WORKER COORDINATION: poll for pending handoffs
+      // WORKER COORDINATION: poll for pending handoffs (address optional:
+      // a worker without a fixed MC_HOST claims any pending handoff and
+      // connects to the address captured in that session's playerState).
       if (req.method === "GET" && id === "worker" && action === "pending") {
         const serverAddress = url.searchParams.get("serverAddress");
-        if (!serverAddress || !ADDRESS_RE.test(serverAddress)) {
-          return sendError(res, 400, "validation", "serverAddress query parameter required");
+        if (serverAddress && !ADDRESS_RE.test(serverAddress)) {
+          return sendError(res, 400, "validation", "serverAddress is invalid");
         }
         const pending = store.findPendingHandoff(serverAddress);
         if (!pending) return sendJson(res, 200, { pending: false });

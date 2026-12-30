@@ -1,6 +1,7 @@
 import mc from "minecraft-protocol";
 import fs from "node:fs";
 import path from "node:path";
+import { createServer as httpCreateServer } from "node:http";
 import crypto from "node:crypto";
 
 /**
@@ -33,6 +34,7 @@ const DEFAULTS = {
   positionVerifyTimeoutMs: 20000,
   positionCorrectionTimeoutMs: 4000,
   lockFile: "./worker.lock",
+  httpPort: 0,
   lockEnabled: true,
   stateFile: "./worker-state.json",
   stateEnabled: true,
@@ -182,7 +184,10 @@ export function loadConfigFromEnv() {
   const bool = (name, d) => process.env[name] === undefined ? d : (process.env[name] === "true" || process.env[name] === "1");
   const cfg = {
     ...DEFAULTS,
-    host: req("MC_HOST"),
+    // Optional: when empty, claim any pending handoff and use the server
+    // address captured in that session's playerState.
+    host: process.env.MC_HOST || "",
+    httpPort: int("PORT", 0),
     port: int("MC_PORT", DEFAULTS.port),
     username: process.env.MC_USERNAME || DEFAULTS.username,
     auth: process.env.MC_AUTH || DEFAULTS.auth,
@@ -605,9 +610,23 @@ export function createWorker(config, deps = {}) {
       } catch (e) { log("AUTH_CACHE_SEED_FAILED", { error: e.message }); }
     }
 
+    // Target comes from the handoff session when MC_HOST is not pinned.
+    const rawAddr = w.session?.playerState?.serverAddress || w.session?.serverAddress || (cfg.host ? `${cfg.host}:${cfg.port}` : null);
+    let targetHost = cfg.host;
+    let targetPort = cfg.port;
+    if (rawAddr) {
+      const m = String(rawAddr).match(/^(.+):(\d{1,5})$/);
+      if (m) { targetHost = m[1]; targetPort = parseInt(m[2], 10); } else { targetHost = String(rawAddr); }
+    }
+    if (!targetHost) {
+      log("NO_TARGET_SERVER", { generation });
+      w.connectInFlight = false;
+      return;
+    }
+
     const options = {
-      host: cfg.host,
-      port: cfg.port,
+      host: targetHost,
+      port: targetPort,
       username: authUsername,
       auth: cfg.auth,
       version: cfg.version,
@@ -618,7 +637,7 @@ export function createWorker(config, deps = {}) {
     };
     if (cfg.auth === "microsoft" && cfg.refreshToken) options.refreshToken = cfg.refreshToken;
 
-    log("CONNECTING", { host: cfg.host, port: cfg.port, auth: cfg.auth, generation, username: authUsername });
+    log("CONNECTING", { host: targetHost, port: targetPort, auth: cfg.auth, generation, username: authUsername });
 
     let client;
     try {
@@ -803,7 +822,10 @@ export function createWorker(config, deps = {}) {
     if (w.pollInFlight || w.stopped || w.sessionId || w.connectInFlight || w.state === WorkerState.PLAY_JOINED || w.state === WorkerState.POSITION_SYNC || w.state === WorkerState.ACTIVE) return;
     w.pollInFlight = true;
     try {
-      const res = await backendRequest("GET", `/api/v1/sessions/worker/pending?serverAddress=${encodeURIComponent(`${cfg.host}:${cfg.port}`)}`);
+      const pendingPath = cfg.host
+        ? `/api/v1/sessions/worker/pending?serverAddress=${encodeURIComponent(`${cfg.host}:${cfg.port}`)}`
+        : "/api/v1/sessions/worker/pending";
+      const res = await backendRequest("GET", pendingPath);
       if (res?.pending && res.session) {
         const claimed = await claimHandoff(res.session);
         if (claimed) await startHandoff(res.session, { alreadyClaimed: true });
@@ -821,7 +843,7 @@ export function createWorker(config, deps = {}) {
     if (!saved?.sessionId) return false;
     try {
       const s = await backendRequest("GET", `/api/v1/sessions/${saved.sessionId}?clientId=${encodeURIComponent(saved.ownerClientId || cfg.clientId)}`);
-      if (!s || (s.serverAddress && s.serverAddress !== `${cfg.host}:${cfg.port}`)) { clearState(); return false; }
+      if (!s || (cfg.host && s.serverAddress && s.serverAddress !== `${cfg.host}:${cfg.port}`)) { clearState(); return false; }
       if (["handoff_failed", "disconnected"].includes(s.status)) { clearState(); return false; }
       const session = { ...s, playerState: s.playerState || saved.playerState };
       w.claimId = saved.claimId || null;
@@ -890,6 +912,27 @@ export function createWorker(config, deps = {}) {
 
   async function start() {
     if (cfg.lockEnabled && !acquireLockSync()) throw new Error("worker lock already held");
+    // Optional HTTP health server (Render Web Services bind PORT and probe it).
+    if (cfg.httpPort > 0) {
+      w.httpServer = httpCreateServer((req, res) => {
+        if (req.url === "/health" || req.url === "/") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            ok: true, service: "serverdock-cloud-worker", workerId: cfg.clientId,
+            state: w.state, sessionId: w.sessionId, positionVerified: w.positionVerified,
+            time: new Date().toISOString(),
+          }));
+        } else {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "not_found" }));
+        }
+      });
+      await new Promise((resolve, reject) => {
+        w.httpServer.once("error", reject);
+        w.httpServer.listen(cfg.httpPort, resolve);
+      });
+      log("HTTP_HEALTH_LISTENING", { port: cfg.httpPort });
+    }
     stopTimer("poll");
     w.timers.poll = setInterval(() => { void pollOnce(); }, cfg.pollIntervalMs);
     w.timers.poll.unref?.();
@@ -923,6 +966,10 @@ export function createWorker(config, deps = {}) {
     try { w.client?.quit?.("ServerDock Cloud worker stopping"); } catch {}
     try { w.client?.end?.(); } catch {}
     w.client = null;
+    if (w.httpServer) {
+      await new Promise((resolve) => { try { w.httpServer.close(() => resolve()); } catch { resolve(); } });
+      w.httpServer = null;
+    }
     releaseLockSync();
     log("WORKER_STOPPED", {});
   }
