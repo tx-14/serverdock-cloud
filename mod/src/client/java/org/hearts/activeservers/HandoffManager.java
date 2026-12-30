@@ -8,6 +8,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -17,13 +18,8 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.client.input.Input;
 import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.inventory.Inventory;
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NbtCompound;
-import net.minecraft.nbt.NbtList;
-import net.minecraft.registry.RegistryKey;
-import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.GameMode;
 
 /**
@@ -58,6 +54,8 @@ public final class HandoffManager {
     private static volatile String lastError = "";
     private static volatile String sessionId = "";
     private static volatile long lastPollMillis = 0;
+    private static volatile boolean cancelRequested = false;
+    private static volatile String cancelReason = "";
 
     private HandoffManager() {}
 
@@ -80,9 +78,17 @@ public final class HandoffManager {
         return s != State.IDLE && s != State.FAILED;
     }
 
-    /** Captures essential player state for handoff. */
+    /**
+     * Captures essential player state for handoff.
+     * Must be called on the Minecraft client (main) thread: the pause-menu
+     * button handler runs there, and reading live client state from the
+     * handoff executor thread would race with ticking/movement.
+     */
     public static PlayerState capturePlayerState() {
         MinecraftClient client = MinecraftClient.getInstance();
+        if (client == null || !client.isOnThread()) {
+            return null;
+        }
         ClientPlayNetworkHandler handler = client.getNetworkHandler();
         if (handler == null || client.world == null || client.player == null) {
             return null;
@@ -94,6 +100,9 @@ public final class HandoffManager {
         ClientWorld world = client.world;
 
         PlayerState state = new PlayerState();
+        UUID uuid = client.getSession().getUuidOrNull();
+        state.uuid = uuid != null ? uuid.toString() : null;
+        state.username = client.getSession().getUsername();
         state.serverAddress = server.address;
         state.serverName = server.name;
         state.dimension = world.getRegistryKey().getValue().toString();
@@ -102,33 +111,55 @@ public final class HandoffManager {
         state.z = player.getZ();
         state.yaw = player.getYaw();
         state.pitch = player.getPitch();
+        state.onGround = player.isOnGround();
         state.health = player.getHealth();
         state.foodLevel = player.getHungerManager().getFoodLevel();
-        net.minecraft.world.GameMode gm = client.interactionManager != null ? client.interactionManager.getCurrentGameMode() : null;
-        state.gameMode = gm != null ? gm.getSimpleTranslatableName().getString() : "survival";
+        state.saturation = player.getHungerManager().getSaturationLevel();
+        GameMode gm = client.interactionManager != null ? client.interactionManager.getCurrentGameMode() : null;
+        // Protocol-facing names are the enum constants (survival/creative/...),
+        // not localized display text.
+        state.gameMode = gm != null ? gm.name().toLowerCase(Locale.ROOT) : "survival";
         state.experience = player.experienceLevel;
         state.experienceProgress = player.experienceProgress;
-        // Inventory serialization skipped for now (component-based in 1.21+)
+        state.capturedAtEpochMs = System.currentTimeMillis();
+        // Inventory/health/gamemode are restored by the server from saved
+        // player data for the same UUID; a client cannot inject them.
         return state;
     }
 
-    /** Starts the handoff process. Returns future that completes when handoff succeeds or fails. */
+    /** Starts the handoff process. Must be called on the client main thread. */
     public static CompletableFuture<Boolean> startHandoff() {
         if (isHandoffInProgress()) {
             return CompletableFuture.completedFuture(false);
         }
+        // 1. Capture on the main thread, before any async work.
+        PlayerState captured = capturePlayerState();
+        if (captured == null) {
+            setError("Not connected to a server");
+            return CompletableFuture.completedFuture(false);
+        }
+        if (!CloudSync.enabled()) {
+            setError("Cloud not configured (backend URL/token missing)");
+            return CompletableFuture.completedFuture(false);
+        }
+        // Freeze local movement input to minimise drift between capture and takeover.
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.player != null) {
+            client.player.input = new Input();
+            client.player.setSprinting(false);
+        }
+        final PlayerState playerState = captured;
         STATE.set(State.PREPARING);
         lastError = "";
         sessionId = "";
+        cancelRequested = false;
+        cancelReason = "";
+        ActiveServers.LOGGER.info("HANDOFF_STARTED capture dimension={} pos={},{},{} yaw={} pitch={} gamemode={}",
+                playerState.dimension, playerState.x, playerState.y, playerState.z,
+                playerState.yaw, playerState.pitch, playerState.gameMode);
 
         return CompletableFuture.supplyAsync(() -> {
             try {
-                // 1. Capture player state
-                PlayerState playerState = capturePlayerState();
-                if (playerState == null) {
-                    setError("Not connected to a server");
-                    return false;
-                }
 
                 // 2. Register session with backend (if not already)
                 String backendUrl = ActiveServers.CONFIG.backendUrl();
@@ -173,6 +204,16 @@ public final class HandoffManager {
     private static boolean pollForCompletion(String backendUrl, String token, String clientId) throws IOException, InterruptedException {
         long deadline = System.currentTimeMillis() + 120_000; // 2 minute timeout
         while (System.currentTimeMillis() < deadline) {
+            if (cancelRequested) {
+                try {
+                    JsonObject failBody = new JsonObject();
+                    failBody.addProperty("clientId", clientId);
+                    failBody.addProperty("error", cancelReason.isBlank() ? "Cancelled by user" : cancelReason);
+                    send(backendUrl, "POST", "/api/v1/sessions/" + sessionId + "/handoff/fail", failBody, token);
+                } catch (Exception ignored) {}
+                setError(cancelReason.isBlank() ? "Cancelled by user" : cancelReason);
+                return false;
+            }
             Thread.sleep(2000);
             String resp = send(backendUrl, "GET", "/api/v1/sessions/" + sessionId + "?clientId=" + clientId, null, token);
             JsonObject json = GSON.fromJson(resp, JsonObject.class);
@@ -185,19 +226,43 @@ public final class HandoffManager {
                 case "remote_established":
                     STATE.set(State.WORKER_CONNECTED);
                     break;
-                case "remote_verified":
-                    STATE.set(State.VERIFYING);
-                    break;
+                case "remote_verified": {
+                    // Only complete when the worker verified the preserved position.
+                    boolean preserved = json.has("verification")
+                            && json.get("verification").isJsonObject()
+                            && json.get("verification").getAsJsonObject().has("positionPreserved")
+                            && json.get("verification").getAsJsonObject().get("positionPreserved").getAsBoolean();
+                    if (!preserved) {
+                        setError("Worker verification did not confirm preserved position");
+                        return false;
+                    }
+                    STATE.set(State.COMPLETING);
+                    JsonObject completeBody = new JsonObject();
+                    completeBody.addProperty("clientId", clientId);
+                    send(backendUrl, "POST", "/api/v1/sessions/" + sessionId + "/handoff/complete", completeBody, token);
+                    // Disconnect on the client thread and return to the title screen.
+                    completeLocalDisconnect();
+                    return true;
+                }
+                case "remote_verified_position_mismatch": {
+                    String actual = json.has("verification") && json.get("verification").isJsonObject()
+                            && json.get("verification").getAsJsonObject().has("actual")
+                            ? json.get("verification").getAsJsonObject().get("actual").toString() : "unknown";
+                    setError("Position was not preserved (actual: " + actual + ")");
+                    return false;
+                }
                 case "local_disconnected":
                 case "cloud_active":
                     STATE.set(State.COMPLETING);
-                    // Complete the handoff locally
                     completeLocalDisconnect();
                     return true;
                 case "handoff_failed":
-                    String error = json.has("lastError") ? json.get("lastError").getAsString() : "Unknown error";
+                    String error = json.has("lastError") && !json.get("lastError").isJsonNull()
+                            ? json.get("lastError").getAsString() : "Unknown error";
                     setError("Worker reported failure: " + error);
                     return false;
+                default:
+                    break;
             }
         }
         setError("Handoff timed out waiting for worker");
@@ -206,30 +271,27 @@ public final class HandoffManager {
 
     private static void completeLocalDisconnect() {
         MinecraftClient client = MinecraftClient.getInstance();
-        if (client.getNetworkHandler() != null) {
-            // Send disconnect packet and clean up
-            client.getNetworkHandler().getConnection().disconnect(
-                net.minecraft.text.Text.literal("Session moved to cloud")
-            );
+        Runnable task = () -> {
+            // If the server already displaced this connection (duplicate login
+            // when the worker joined with the same UUID), there is nothing to
+            // disconnect gracefully; just make sure we land on the title screen.
+            client.disconnect(new net.minecraft.client.gui.screen.TitleScreen(), false);
+            ActiveServers.LOGGER.info("LOCAL_CLIENT_DISCONNECTED");
+        };
+        if (client.isOnThread()) {
+            task.run();
+        } else {
+            client.execute(task);
         }
-        // Return to title screen
-        client.execute(() -> client.setScreen(new net.minecraft.client.gui.screen.TitleScreen()));
     }
 
     public static void cancelHandoff(String reason) {
         if (!isHandoffInProgress()) return;
-        try {
-            if (!sessionId.isBlank()) {
-                String backendUrl = ActiveServers.CONFIG.backendUrl();
-                String token = ActiveServers.CONFIG.cloudToken();
-                String clientId = CloudSync.clientId();
-                JsonObject body = new JsonObject();
-                body.addProperty("clientId", clientId);
-                body.addProperty("error", reason);
-                send(backendUrl, "POST", "/api/v1/sessions/" + sessionId + "/handoff/fail", body, token);
-            }
-        } catch (Exception ignored) {}
-        setError(reason);
+        // Called from the main thread: never block it on HTTP. The polling
+        // executor observes this flag, reports the failure, and stops.
+        cancelReason = reason == null ? "" : reason;
+        cancelRequested = true;
+        setError(cancelReason.isBlank() ? "Cancelled by user" : cancelReason);
     }
 
     private static void setError(String msg) {
@@ -261,15 +323,20 @@ public final class HandoffManager {
 
     /** Player state serializable to JSON for handoff. */
     public static class PlayerState {
+        public String uuid;
+        public String username;
         public String serverAddress;
         public String serverName;
         public String dimension;
         public double x, y, z;
         public float yaw, pitch;
+        public boolean onGround;
         public float health;
         public int foodLevel;
+        public float saturation;
         public String gameMode;
         public int experience;
         public float experienceProgress;
+        public long capturedAtEpochMs;
     }
 }

@@ -1,5 +1,5 @@
 import { createServer as httpCreateServer } from "node:http";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 
 const ORIGINS = ["local", "worker"];
@@ -11,6 +11,7 @@ const HANDOFF_STATES = [
   "remote_authenticating",
   "remote_established",
   "remote_verified",
+  "remote_verified_position_mismatch",
   "local_disconnected",
   "cloud_active",
   "handoff_failed",
@@ -54,13 +55,26 @@ class Store {
       .filter((s) => s.clientId === clientId)
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   }
-  // Worker coordination: find sessions awaiting handoff for a server
+  // Worker coordination: find sessions awaiting handoff for a server.
+  // Expired claims return to the pending pool (crash recovery).
   findPendingHandoff(serverAddress) {
+    let changed = false;
     for (const s of this.byId.values()) {
-      if (s.serverAddress === serverAddress && s.status === "handoff_preparing") {
+      if (s.serverAddress !== serverAddress) continue;
+      const claimExpired = !s.claimExpiresAt || new Date(s.claimExpiresAt) <= new Date();
+      if (claimExpired && (s.status === "remote_authenticating" || s.status === "remote_established")) {
+        s.status = "handoff_preparing";
+        s.workerId = null;
+        s.claimId = null;
+        s.claimExpiresAt = null;
+        changed = true;
+      }
+      if (s.status === "handoff_preparing") {
+        if (changed) this.save();
         return s;
       }
     }
+    if (changed) this.save();
     return null;
   }
 }
@@ -94,6 +108,91 @@ function readBody(req) {
 
 function validateHandoffState(status) {
   return HANDOFF_STATES.includes(status);
+}
+
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const USERNAME_RE = /^[A-Za-z0-9_]{3,16}$/;
+const DIMENSION_RE = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
+
+function finiteNumber(v) { return typeof v === "number" && Number.isFinite(v); }
+
+function sanitizePosition(p) {
+  if (!p || typeof p !== "object") return null;
+  const out = {};
+  for (const k of ["x", "y", "z", "yaw", "pitch", "health", "food"]) {
+    if (p[k] !== undefined) {
+      if (!finiteNumber(p[k])) return null;
+      out[k] = p[k];
+    }
+  }
+  if (out.x !== undefined && (out.x < -30000000 || out.x > 30000000)) return null;
+  if (out.y !== undefined && (out.y < -4096 || out.y > 4096)) return null;
+  if (out.z !== undefined && (out.z < -30000000 || out.z > 30000000)) return null;
+  if (out.yaw !== undefined && (out.yaw < -360 || out.yaw > 360)) return null;
+  if (out.pitch !== undefined && (out.pitch < -90 || out.pitch > 90)) return null;
+  if (p.dimension !== undefined) {
+    if (!DIMENSION_RE.test(String(p.dimension))) return null;
+    out.dimension = String(p.dimension);
+  }
+  if (p.gameMode !== undefined) {
+    if (!["survival", "creative", "adventure", "spectator"].includes(String(p.gameMode))) return null;
+    out.gameMode = String(p.gameMode);
+  }
+  return out;
+}
+
+function sanitizeVerification(v) {
+  if (!v || typeof v !== "object") return null;
+  const expected = v.expected !== undefined ? sanitizePosition(v.expected) : undefined;
+  const actual = v.actual !== undefined ? sanitizePosition(v.actual) : undefined;
+  if ((v.expected !== undefined && !expected) || (v.actual !== undefined && !actual)) return null;
+  const out = { positionPreserved: v.positionPreserved === true };
+  if (expected) out.expected = expected;
+  if (actual) out.actual = actual;
+  if (finiteNumber(v.deltaBlocks)) out.deltaBlocks = v.deltaBlocks;
+  if (finiteNumber(v.yawDelta)) out.yawDelta = v.yawDelta;
+  if (finiteNumber(v.pitchDelta)) out.pitchDelta = v.pitchDelta;
+  if (v.identity && typeof v.identity === "object") {
+    const id = {};
+    if (v.identity.uuid !== undefined) {
+      if (!UUID_RE.test(String(v.identity.uuid))) return null;
+      id.uuid = String(v.identity.uuid);
+    }
+    if (v.identity.username !== undefined) {
+      if (!USERNAME_RE.test(String(v.identity.username))) return null;
+      id.username = String(v.identity.username);
+    }
+    if (v.identity.expectedUuid !== undefined) {
+      if (!UUID_RE.test(String(v.identity.expectedUuid))) return null;
+      id.expectedUuid = String(v.identity.expectedUuid);
+    }
+    if (v.identity.authMode !== undefined) {
+      if (!["offline", "microsoft", "mojang"].includes(String(v.identity.authMode))) return null;
+      id.authMode = String(v.identity.authMode);
+    }
+    if (v.identity.verified !== undefined) id.verified = v.identity.verified === true;
+    out.identity = id;
+  }
+  return out;
+}
+
+function offlineUuid(username) {
+  const ns = Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex");
+  const hash = createHash("md5").update(ns).update(String(username), "utf8").digest();
+  hash[6] = (hash[6] & 0x0f) | 0x30;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const h = hash.toString("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+function validatePlayerState(ps) {
+  if (ps === undefined || ps === null) return null;
+  if (typeof ps !== "object") return "invalid";
+  const pos = sanitizePosition(ps);
+  if (!pos) return "invalid";
+  if (ps.uuid !== undefined && !UUID_RE.test(String(ps.uuid))) return "invalid";
+  if (ps.username !== undefined && !USERNAME_RE.test(String(ps.username))) return "invalid";
+  return pos;
 }
 
 export function createApp({ token, dataFile } = {}) {
@@ -175,6 +274,12 @@ export function createApp({ token, dataFile } = {}) {
           handoffStartedAt: null,
           workerConnectedAt: null,
           verifiedAt: null,
+          // Claim fields
+          workerId: null,
+          claimId: null,
+          claimExpiresAt: null,
+          verification: null,
+          lastWorkerHeartbeatAt: null,
         };
         store.put(session);
         return sendJson(res, existing ? 200 : 201, session);
@@ -205,14 +310,31 @@ export function createApp({ token, dataFile } = {}) {
       if (req.method === "POST" && (action === "resume" || action === "disconnect" || action === "heartbeat")) {
         const body = await readBody(req).catch(() => ({}));
         const clientId = String(body.clientId ?? url.searchParams.get("clientId") ?? "");
+        const workerId = body.workerId !== undefined ? String(body.workerId) : null;
+        const claimId = body.claimId !== undefined ? String(body.claimId) : null;
         const s = store.get(id);
         if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
+        if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
         const now = new Date().toISOString();
         if (action === "resume") { s.resumeRequestedAt = now; s.status = "resume_requested"; }
         if (action === "disconnect") { s.disconnectRequestedAt = now; s.status = "disconnect_requested"; }
         if (action === "heartbeat") {
           s.lastHeartbeatAt = now;
+          s.lastWorkerHeartbeatAt = now;
           if (typeof body.status === "string" && body.status && validateHandoffState(body.status)) s.status = body.status.slice(0, 32);
+          // Renew an active claim so a healthy worker is never displaced mid-session.
+          if (s.claimId && (!claimId || s.claimId === claimId)) {
+            s.claimExpiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+          }
+          if (body.position !== undefined) {
+            const pos = sanitizePosition(body.position);
+            if (!pos) return sendError(res, 400, "validation", "position is invalid");
+            s.workerPosition = pos;
+          }
+          if (body.minecraftState !== undefined) s.minecraftState = String(body.minecraftState).slice(0, 64);
+          if (body.positionVerified !== undefined) s.positionVerified = body.positionVerified === true;
+          if (body.identityVerified !== undefined) s.identityVerified = body.identityVerified === true;
         }
         s.updatedAt = now;
         store.put(s);
@@ -220,6 +342,59 @@ export function createApp({ token, dataFile } = {}) {
       }
 
       // HANDOFF PROTOCOL ENDPOINTS
+      if (req.method === "POST" && action === "handoff" && parts[5] === "claim") {
+        // Worker claims a pending handoff. body.clientId is the session owner;
+        // body.workerId is the claiming worker (defaults to owner for legacy callers).
+        const body = await readBody(req).catch(() => ({}));
+        const clientId = String(body.clientId ?? "");
+        const workerId = String(body.workerId ?? clientId);
+        const s = store.get(id);
+        if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (!CLIENT_ID_RE.test(workerId)) return sendError(res, 400, "validation", "workerId is invalid");
+        const claimActive = s.claimExpiresAt && new Date(s.claimExpiresAt) > new Date();
+        const claimable = s.status === "handoff_preparing" ||
+          ((s.status === "remote_authenticating" || s.status === "remote_established") && !claimActive);
+        if (!claimable) {
+          return sendError(res, 400, "invalid_state", "session not in a claimable state");
+        }
+        if (claimActive && s.workerId && s.workerId !== workerId) {
+          return sendError(res, 409, "claimed", "session already claimed by another worker");
+        }
+        // Same worker reclaiming/extending its own claim keeps the claimId.
+        const renewing = claimActive && s.workerId === workerId && s.claimId;
+        const claimId = renewing ? s.claimId : randomUUID();
+        const claimExpiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString(); // 5 min claim, renewed by heartbeat
+        s.workerId = workerId;
+        s.claimId = claimId;
+        s.claimExpiresAt = claimExpiresAt;
+        s.status = "remote_authenticating";
+        s.updatedAt = new Date().toISOString();
+        store.put(s);
+        return sendJson(res, 200, { claimed: true, claimId, claimExpiresAt, workerId });
+      }
+
+      if (req.method === "POST" && action === "handoff" && parts[5] === "release") {
+        // Worker releases a claim. Verified/active sessions keep their status:
+        // releasing a finished handoff must not resurrect it as pending.
+        const body = await readBody(req).catch(() => ({}));
+        const clientId = String(body.clientId ?? "");
+        const workerId = body.workerId !== undefined ? String(body.workerId) : null;
+        const claimId = String(body.claimId ?? "");
+        const s = store.get(id);
+        if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
+        if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
+        s.workerId = null;
+        s.claimId = null;
+        s.claimExpiresAt = null;
+        if (s.status === "remote_authenticating" || s.status === "remote_established") {
+          s.status = "handoff_preparing";
+        }
+        s.updatedAt = new Date().toISOString();
+        store.put(s);
+        return sendJson(res, 200, { released: true });
+      }
+
       if (req.method === "POST" && action === "handoff" && parts[5] === "start") {
         // Local client initiates handoff
         const body = await readBody(req);
@@ -230,20 +405,36 @@ export function createApp({ token, dataFile } = {}) {
           return sendError(res, 400, "invalid_state", "session not in a state that allows handoff");
         }
         const now = new Date().toISOString();
+        if (body.playerState !== undefined && body.playerState !== null) {
+          if (validatePlayerState(body.playerState) === "invalid") {
+            return sendError(res, 400, "validation", "playerState is invalid");
+          }
+        }
         s.status = "handoff_preparing";
         s.handoffStartedAt = now;
         s.playerState = body.playerState ?? s.playerState; // { position, inventory, health, dimension, gamemode, ... }
+        s.workerId = null;
+        s.claimId = null;
+        s.claimExpiresAt = null;
+        s.verification = null;
+        s.positionVerified = false;
+        s.identityVerified = false;
+        s.lastError = null;
         s.updatedAt = now;
         store.put(s);
         return sendJson(res, 200, s);
       }
 
       if (req.method === "POST" && action === "handoff" && parts[5] === "worker_ready") {
-        // Worker signals it has connected to the server
+        // Worker signals it has connected to the server (claimed worker only).
         const body = await readBody(req).catch(() => ({}));
         const clientId = String(body.clientId ?? "");
+        const workerId = body.workerId !== undefined ? String(body.workerId) : null;
+        const claimId = body.claimId !== undefined ? String(body.claimId) : null;
         const s = store.get(id);
         if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
+        if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
         if (s.status !== "handoff_preparing" && s.status !== "remote_authenticating") {
           return sendError(res, 400, "invalid_state", "session not awaiting worker");
         }
@@ -256,17 +447,44 @@ export function createApp({ token, dataFile } = {}) {
       }
 
       if (req.method === "POST" && action === "handoff" && parts[5] === "verify") {
-        // Worker verifies player is online and visible in player list
+        // Worker verifies identity + authoritative server position.
+        // positionPreserved must be true for remote_verified; a preserved=false
+        // report is recorded as remote_verified_position_mismatch (never success).
         const body = await readBody(req).catch(() => ({}));
         const clientId = String(body.clientId ?? "");
+        const workerId = body.workerId !== undefined ? String(body.workerId) : null;
+        const claimId = body.claimId !== undefined ? String(body.claimId) : null;
         const s = store.get(id);
         if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
+        if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
         if (s.status !== "remote_established") {
           return sendError(res, 400, "invalid_state", "worker not yet established");
         }
+        const verification = sanitizeVerification(body.verification ?? {});
+        if (!verification) return sendError(res, 400, "validation", "verification is invalid");
+        // Identity cross-check against the captured playerState.
+        const expectedUuid = s.playerState?.uuid;
+        const expectedName = s.playerState?.username;
+        const gotUuid = verification.identity?.uuid;
+        const gotName = verification.identity?.username;
+        // On offline-mode servers the server UUID is derived from the username,
+        // not the launcher/premium UUID captured by the mod.
+        const compareUuid = verification.identity?.expectedUuid ||
+          (verification.identity?.authMode === "offline" && expectedName ? offlineUuid(expectedName) : expectedUuid);
+        if (compareUuid && gotUuid && String(compareUuid).replace(/-/g, "").toLowerCase() !== String(gotUuid).replace(/-/g, "").toLowerCase()) {
+          return sendError(res, 409, "identity_mismatch", "worker UUID does not match captured player");
+        }
+        if (expectedName && gotName && String(expectedName).toLowerCase() !== String(gotName).toLowerCase()) {
+          return sendError(res, 409, "identity_mismatch", "worker username does not match captured player");
+        }
         const now = new Date().toISOString();
-        s.status = "remote_verified";
+        s.verification = verification;
         s.verifiedAt = now;
+        s.identityVerified = verification.identity?.verified === true;
+        s.positionVerified = verification.positionPreserved === true;
+        s.status = verification.positionPreserved ? "remote_verified" : "remote_verified_position_mismatch";
+        if (!verification.positionPreserved) s.lastError = "position_not_preserved";
         s.updatedAt = now;
         store.put(s);
         return sendJson(res, 200, s);
@@ -278,8 +496,8 @@ export function createApp({ token, dataFile } = {}) {
         const clientId = String(body.clientId ?? "");
         const s = store.get(id);
         if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
-        if (s.status !== "remote_verified") {
-          return sendError(res, 400, "invalid_state", "session not verified by worker");
+        if (s.status !== "remote_verified" || s.verification?.positionPreserved !== true) {
+          return sendError(res, 400, "invalid_state", "session not verified with preserved position");
         }
         const now = new Date().toISOString();
         s.status = "local_disconnected";
@@ -298,11 +516,21 @@ export function createApp({ token, dataFile } = {}) {
       }
 
       if (req.method === "POST" && action === "handoff" && parts[5] === "fail") {
-        // Handoff failed - local client stays connected
+        // Handoff failed before verification - local client stays connected.
         const body = await readBody(req).catch(() => ({}));
         const clientId = String(body.clientId ?? "");
+        const workerId = body.workerId !== undefined ? String(body.workerId) : null;
+        const claimId = body.claimId !== undefined ? String(body.claimId) : null;
         const s = store.get(id);
         if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
+        if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
+        if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
+        if (body.verification !== undefined) {
+          const verification = sanitizeVerification(body.verification);
+          if (!verification) return sendError(res, 400, "validation", "verification is invalid");
+          s.verification = verification;
+          s.positionVerified = verification.positionPreserved === true;
+        }
         const now = new Date().toISOString();
         s.status = "handoff_failed";
         s.lastError = String(body.error ?? "unknown");
@@ -327,6 +555,8 @@ export function createApp({ token, dataFile } = {}) {
             serverName: pending.serverName,
             playerState: pending.playerState,
             clientId: pending.clientId,
+            status: pending.status,
+            claimExpiresAt: pending.claimExpiresAt,
           }
         });
       }

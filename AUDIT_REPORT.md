@@ -12,14 +12,16 @@
 
 | Component | Status |
 |-----------|--------|
-| Backend (Render Free) | ✅ Deployed & healthy |
-| Backend Tests | ✅ 8/8 pass |
-| Worker (minecraft-protocol) | ✅ Built & tested (offline-mode) |
-| Worker Tests | ✅ 2/2 pass |
+| Backend (Render Free) | ✅ Deployed & healthy (pre-existing service; new handoff code not yet redeployed) |
+| Backend Tests | ✅ 11/11 pass (local) |
+| Worker (minecraft-protocol) | ✅ Built & tested (offline-mode + fake-client position/identity tests) |
+| Worker Tests | ✅ 8/8 pass (local) |
 | Fabric Mod | ✅ Builds successfully |
-| Mod Handoff Integration | ✅ Implemented |
-| GitHub Actions Keep-Alive | ✅ Created |
-| Final JAR | ✅ `mod/build/libs/serverdock-cloud-1.0.0-beta.8-cloud.1.jar` (76 KB) |
+| Mod Handoff Integration | ✅ Implemented (main-thread capture, identity/position verify gate, `/complete` call) |
+| GitHub Actions Keep-Alive | ⚠️ Local file only — not pushed (needs `workflow` OAuth scope) |
+| Final JAR | ✅ `mod/build/libs/serverdock-cloud-1.0.0-beta.8-cloud.1.jar` (77,091 bytes) |
+
+> **2026-12-30 update:** Reliability + position-preservation pass completed in code and local tests. The worker now claims sessions atomically (5-min renewable lease), verifies the authoritative server `position` packet (dimension mandatory, ≤0.5 blocks, ≤2° yaw/pitch, relative-flag aware), sends at most one same-dimension correction, and only then reports `remote_verified`. Backend rejects completion unless `verification.positionPreserved === true`. **Not yet verified:** Microsoft/Premium login, duplicate-login replacement timing, inventory/gamemode restoration, and position on a real Paper/Vanilla server — see section 13.
 
 ---
 
@@ -293,5 +295,84 @@ JAR: mod/build/libs/serverdock-cloud-1.0.0-beta.8-cloud.1.jar (76,133 bytes)
 ---
 
 **Final JAR Path:** `D:\project\afk\serverdock-cloud\mod\build\libs\serverdock-cloud-1.0.0-beta.8-cloud.1.jar`  
-**File Size:** 76,133 bytes  
-**Build Time:** 2026-12-29 12:31 PM
+**File Size:** 77,091 bytes
+**Build Time:** 2026-12-30 (local Gradle build, BUILD SUCCESSFUL)
+
+---
+
+## 13. 2026-12-30 Reliability & Position-Preservation Pass
+
+### Verified facts (executed locally)
+
+- Backend tests: **11/11 pass**, including claim race, wrong-worker rejection,
+  position-mismatch not completable, and invalid playerState rejection.
+- Worker tests: **8/8 pass**, including a real `minecraft-protocol` offline
+  1.21.11 session, fake-client handoffs (exact match → zero corrections;
+  spawn mismatch → exactly one correction → verified on authoritative packet;
+  dimension mismatch → fail with no correction; identity mismatch → rejected),
+  relative position-flag handling, offline-UUID derivation, and Live auth-cache seeding.
+- Fabric build: **BUILD SUCCESSFUL**; JAR contains `HandoffManager`,
+  `PauseMenuMixin`, `activeservers.mixins.json`, and `fabric.mod.json`.
+- `minecraft-protocol` auto-responds to `keep_alive` and times out stale
+  keep-alives; the worker now also runs a packet-stall watchdog, generation
+  guards against stale client events, single-flight poll/connect/heartbeat,
+  exponential backoff with jitter, and structured JSON logs (`HANDOFF_STARTED`,
+  `PLAYER_STATE_CAPTURED`, `WORKER_CLAIMED`, `WORKER_AUTHENTICATED`,
+  `WORKER_PLAY_JOINED`, `POSITION_RECEIVED`, `POSITION_VERIFIED`,
+  `HANDOFF_COMPLETED`, `LOCAL_CLIENT_DISCONNECTED` where applicable).
+
+### Position logic implemented
+
+- Mod captures UUID/username, server, dimension, exact XYZ/yaw/pitch,
+  onGround, health/food/saturation, normalised gamemode, XP, and timestamp
+  **on the client main thread**; local movement input is frozen at click.
+- Worker parses `login`/`respawn` SpawnInfo (dimension + gamemode), applies
+  relative-flagged `position` packets, acknowledges teleports with
+  `teleport_confirm`, waits a settle window for delayed plugin teleports, then
+  compares dimension (mandatory), distance ≤0.5 blocks, yaw/pitch ≤2°.
+- On same-dimension mismatch it sends **one** `position_look` correction and
+  requires a follow-up authoritative packet; silence is reported as
+  `position_correction_unconfirmed`, never success. No chat/tp commands.
+- Backend only allows `/complete` when `verification.positionPreserved === true`;
+  false reports land in `remote_verified_position_mismatch`.
+- Inventory/gamemode/health are **not** injected by the worker; they rely on
+  the server restoring saved player data for the same UUID. This is unverified
+  on a real server (below).
+
+### Unverified assumptions / blockers
+
+1. **Microsoft/Premium auth** — code paths exist (incl. seeding the Live token
+   cache from `MC_REFRESH_TOKEN` when no cached token exists), but no real
+   premium login was performed. `minecraft-protocol` 1.68 requires Node ≥22.
+2. **Duplicate-login timing** — with the same UUID the server will likely kick
+   the local client when the worker joins; whether saved player data (position,
+   inventory, gamemode) is flushed and reloaded intact must be observed on a
+   real Vanilla/Paper 1.21.11 server. Until then, strict “verify before local
+   disconnect” with identical identity may be physically impossible.
+3. **Spawn/Lobby plugins** — detected as position mismatch (plus one correction
+   attempt); servers that force lobby on join will fail verification by design.
+4. **Correction acceptance** — if the server never echoes a position packet
+   after a valid correction, the worker reports unconfirmed rather than success.
+5. **Worker hosting** — cannot run continuously on Render Free (no background
+   workers; web services sleep). Needs Oracle Cloud Always Free ARM or a
+   self-hosted/supervised process. Not deployed by this pass.
+6. **GitHub keep-alive** — `.github/workflows/keep-alive.yml` is syntactically a
+   standard 8-minute `GET /health` cron with concurrency guard, but it is
+   **not pushed**: the GitHub token lacks the `workflow` scope and `.gitignore`
+   excludes the folder. Pushing it requires workflow permission approval.
+
+### Exact remaining manual steps
+
+1. Redeploy the **existing** Render backend service from this commit (no new
+   service, no paid plan) so Claim/verify gates go live.
+2. Host the worker (Oracle Cloud Free ARM or supervised self-host; Node ≥22),
+   set `MC_HOST/MC_PORT`, `BACKEND_URL`, `BACKEND_API_TOKEN`, and either
+   offline test mode or `MC_AUTH=microsoft` + `MC_REFRESH_TOKEN` /
+   `MC_ALLOW_DEVICE_CODE=1` with `MC_PROFILES_FOLDER` on persistent storage.
+3. Install the JAR, set Backend URL + token in mod settings.
+4. Real acceptance test on a local Paper/Vanilla 1.21.11 server: walk to
+   distinctive coordinates, click **Mod Cloud Server**, then from the server
+   console verify `/list`, `data get entity <player> Pos/Dimension`, gamemode,
+   and inventory after the local client reaches the title screen.
+5. For GitHub keep-alive: grant the `workflow` scope (or push via web UI),
+   then remove the `.gitignore` exclusion for `.github/workflows/`.

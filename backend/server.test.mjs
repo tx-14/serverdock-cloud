@@ -122,19 +122,37 @@ test("handoff protocol: start -> worker_ready -> verify -> complete", async () =
   assert.ok(start.json.handoffStartedAt);
   assert.deepEqual(start.json.playerState, { x: 100, y: 64, z: 200, health: 20, inventory: [] });
 
+  // Worker claims the handoff (owner clientId + its own workerId)
+  const claim = await call("POST", `/api/v1/sessions/${id}/handoff/claim`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1", workerId: "worker-1" }
+  });
+  assert.equal(claim.status, 200);
+  assert.equal(claim.json.claimed, true);
+  assert.ok(claim.json.claimId);
+
   // Worker signals ready
   const workerReady = await call("POST", `/api/v1/sessions/${id}/handoff/worker_ready`, {
     token: TOKEN,
-    body: { clientId: "desktop-1" }
+    body: { clientId: "desktop-1", workerId: "worker-1", claimId: claim.json.claimId }
   });
   assert.equal(workerReady.status, 200);
   assert.equal(workerReady.json.status, "remote_established");
   assert.ok(workerReady.json.workerConnectedAt);
 
-  // Worker verifies player online
+  // Worker verifies player online at the captured position
   const verify = await call("POST", `/api/v1/sessions/${id}/handoff/verify`, {
     token: TOKEN,
-    body: { clientId: "desktop-1" }
+    body: {
+      clientId: "desktop-1", workerId: "worker-1", claimId: claim.json.claimId,
+      verification: {
+        positionPreserved: true,
+        expected: { x: 100, y: 64, z: 200, dimension: "minecraft:overworld" },
+        actual: { x: 100.1, y: 64, z: 200.1, dimension: "minecraft:overworld" },
+        deltaBlocks: 0.14,
+        identity: { verified: true },
+      },
+    }
   });
   assert.equal(verify.status, 200);
   assert.equal(verify.json.status, "remote_verified");
@@ -147,6 +165,84 @@ test("handoff protocol: start -> worker_ready -> verify -> complete", async () =
   });
   assert.equal(complete.status, 200);
   assert.equal(complete.json.status, "local_disconnected");
+});
+
+test("claim race: second worker loses, wrong worker cannot verify", async () => {
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", origin: "local" },
+  });
+  const id = reg.json.id;
+  await call("POST", `/api/v1/sessions/${id}/handoff/start`, { token: TOKEN, body: { clientId: "desktop-1" } });
+
+  const c1 = await call("POST", `/api/v1/sessions/${id}/handoff/claim`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1" },
+  });
+  assert.equal(c1.status, 200);
+
+  const c2 = await call("POST", `/api/v1/sessions/${id}/handoff/claim`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-2" },
+  });
+  assert.equal(c2.status, 400); // no longer claimable (remote_authenticating, active claim)
+
+  await call("POST", `/api/v1/sessions/${id}/handoff/worker_ready`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1", claimId: c1.json.claimId },
+  });
+  const badVerify = await call("POST", `/api/v1/sessions/${id}/handoff/verify`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1", workerId: "worker-2", verification: { positionPreserved: true } },
+  });
+  assert.equal(badVerify.status, 403);
+});
+
+test("position mismatch verify is not completable", async () => {
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", origin: "local" },
+  });
+  const id = reg.json.id;
+  await call("POST", `/api/v1/sessions/${id}/handoff/start`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1", playerState: { x: 100, y: 64, z: 200, dimension: "minecraft:overworld" } },
+  });
+  const claim = await call("POST", `/api/v1/sessions/${id}/handoff/claim`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1" },
+  });
+  await call("POST", `/api/v1/sessions/${id}/handoff/worker_ready`, {
+    token: TOKEN, body: { clientId: "desktop-1", workerId: "worker-1", claimId: claim.json.claimId },
+  });
+  const verify = await call("POST", `/api/v1/sessions/${id}/handoff/verify`, {
+    token: TOKEN,
+    body: {
+      clientId: "desktop-1", workerId: "worker-1", claimId: claim.json.claimId,
+      verification: {
+        positionPreserved: false,
+        expected: { x: 100, y: 64, z: 200, dimension: "minecraft:overworld" },
+        actual: { x: 0, y: 65, z: 0, dimension: "minecraft:overworld" },
+        deltaBlocks: 250,
+      },
+    },
+  });
+  assert.equal(verify.status, 200);
+  assert.equal(verify.json.status, "remote_verified_position_mismatch");
+
+  const complete = await call("POST", `/api/v1/sessions/${id}/handoff/complete`, {
+    token: TOKEN, body: { clientId: "desktop-1" },
+  });
+  assert.equal(complete.status, 400);
+});
+
+test("invalid playerState is rejected", async () => {
+  const reg = await call("POST", "/api/v1/sessions/register", {
+    token: TOKEN,
+    body: { clientId: "desktop-1", serverAddress: "play.example.net", origin: "local" },
+  });
+  const id = reg.json.id;
+  const bad = await call("POST", `/api/v1/sessions/${id}/handoff/start`, {
+    token: TOKEN,
+    body: { clientId: "desktop-1", playerState: { x: "not-a-number" } },
+  });
+  assert.equal(bad.status, 400);
 });
 
 test("handoff fail endpoint", async () => {

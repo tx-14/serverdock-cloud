@@ -1,322 +1,954 @@
 import mc from "minecraft-protocol";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
 
 /**
- * ServerDock Cloud Worker - Headless Minecraft Protocol Client
- *
- * Maintains a genuine, authenticated Minecraft protocol connection to a server
- * independently of the local game client. This is the ONLY way a player can
- * remain genuinely online after the local Minecraft client disconnects.
- *
- * Architecture:
- * - Polls backend for pending handoffs matching its configured server
- * - When handoff_preparing session found: authenticates, joins server
- * - Reports worker_ready -> backend verifies -> local client disconnects
- * - Maintains connection with heartbeats, auto-reconnect on disconnect
- *
- * Auth modes:
- * - "offline": No Microsoft auth (offline-mode servers only, for testing)
- * - "microsoft": Legitimate Microsoft/Minecraft auth via minecraft-protocol
- *   Requires MC_REFRESH_TOKEN environment variable (never logged)
- *
- * Environment variables:
- * - MC_HOST: Target server hostname (required)
- * - MC_PORT: Target server port (default 25565)
- * - MC_USERNAME: Username for offline auth (default: "CloudDockWorker")
- * - MC_AUTH: "offline" or "microsoft" (default: "offline")
- * - MC_REFRESH_TOKEN: Microsoft refresh token (required for microsoft auth)
- * - MC_VERSION: Protocol version (default: auto-detect)
- * - BACKEND_URL: Backend API URL (e.g. https://serverdock-cloud-backend.onrender.com)
- * - BACKEND_API_TOKEN: Backend authentication token
- * - CLIENT_ID: Worker client ID (default: "worker-1")
- * - HEARTBEAT_MS: Backend heartbeat interval (default: 30000)
- * - POLL_INTERVAL_MS: Backend poll interval for pending handoffs (default: 5000)
+ * ServerDock Cloud Worker - headless Minecraft protocol client.
+ * Polls the existing backend for a handed-off session, claims it, joins the
+ * Minecraft server with the captured identity, verifies the authoritative
+ * server position/dimension, then keeps that real connection alive.
  */
 
-function requiredEnv(name) {
-  const val = process.env[name];
-  if (!val) {
-    console.error(`[worker] Missing required environment variable: ${name}`);
+const DEFAULTS = {
+  port: 25565,
+  username: "CloudDockWorker",
+  auth: "offline",
+  version: null,
+  clientId: "worker-1",
+  heartbeatMs: 30000,
+  pollIntervalMs: 5000,
+  keepAlive: true,
+  checkTimeoutInterval: 30000,
+  stallTimeoutMs: 90000,
+  connectTimeoutMs: 30000,
+  playTimeoutMs: 60000,
+  reconnectBaseMs: 1000,
+  maxReconnectDelayMs: 300000,
+  handoffTimeoutMs: 120000,
+  positionToleranceBlocks: 0.5,
+  yawToleranceDeg: 2,
+  pitchToleranceDeg: 2,
+  positionSettleMs: 4000,
+  positionVerifyTimeoutMs: 20000,
+  positionCorrectionTimeoutMs: 4000,
+  lockFile: "./worker.lock",
+  lockEnabled: true,
+  stateFile: "./worker-state.json",
+  stateEnabled: true,
+  profilesFolder: "./worker-profiles",
+};
+
+export const WorkerState = Object.freeze({
+  POLLING: "POLLING",
+  CLAIMED: "CLAIMED",
+  AUTHENTICATING: "AUTHENTICATING",
+  CONNECTING: "CONNECTING",
+  CONFIGURATION: "CONFIGURATION",
+  PLAY_JOINED: "PLAY_JOINED",
+  POSITION_SYNC: "POSITION_SYNC",
+  ACTIVE: "ACTIVE",
+  BACKOFF: "BACKOFF",
+  FATAL: "FATAL",
+  SHUTTING_DOWN: "SHUTTING_DOWN",
+});
+
+export function normalizeAngle(angle) {
+  if (!Number.isFinite(angle)) return 0;
+  let a = ((angle + 180) % 360 + 360) % 360 - 180;
+  return Math.abs(a);
+}
+
+function signedAngleDelta(from, to) {
+  let d = ((to - from) % 360 + 540) % 360 - 180;
+  return d;
+}
+
+export function angleDelta(a, b) {
+  return Math.abs(signedAngleDelta(a, b));
+}
+
+export function positionDelta(expected, actual) {
+  if (!expected || !actual) return null;
+  const dx = actual.x - expected.x;
+  const dy = actual.y - expected.y;
+  const dz = actual.z - expected.z;
+  return {
+    dx, dy, dz,
+    distance: Math.sqrt(dx * dx + dy * dy + dz * dz),
+    yawDelta: angleDelta(expected.yaw ?? 0, actual.yaw ?? 0),
+    pitchDelta: Math.abs((actual.pitch ?? 0) - (expected.pitch ?? 0)),
+    dimensionMatch: expected.dimension === actual.dimension,
+  };
+}
+
+const RELATIVE_FLAGS = ["x", "y", "z", "yaw", "pitch", "dx", "dy", "dz", "yawDelta"];
+
+function flagEnabled(flags, name) {
+  if (!flags) return false;
+  if (typeof flags === "object") return flags[name] === true;
+  if (typeof flags === "number") {
+    const idx = RELATIVE_FLAGS.indexOf(name);
+    return idx >= 0 && ((flags >> idx) & 1) === 1;
+  }
+  return false;
+}
+
+/**
+ * Convert a 1.21.11 server `position` packet to an absolute position.
+ * Relative components (per flags) are applied to the previous position.
+ * Returns null if a relative packet arrives before any absolute base.
+ */
+export function applyPositionPacket(prev, packet) {
+  const relativeX = flagEnabled(packet.flags, "x");
+  const relativeY = flagEnabled(packet.flags, "y");
+  const relativeZ = flagEnabled(packet.flags, "z");
+  const relativeYaw = flagEnabled(packet.flags, "yaw") || flagEnabled(packet.flags, "yawDelta");
+  const relativePitch = flagEnabled(packet.flags, "pitch");
+  if ((relativeX || relativeY || relativeZ || relativeYaw || relativePitch) && !prev) return null;
+  return {
+    x: relativeX ? prev.x + packet.x : packet.x,
+    y: relativeY ? prev.y + packet.y : packet.y,
+    z: relativeZ ? prev.z + packet.z : packet.z,
+    yaw: relativeYaw ? prev.yaw + packet.yaw : packet.yaw,
+    pitch: relativePitch ? prev.pitch + packet.pitch : packet.pitch,
+    onGround: prev?.onGround ?? true,
+    teleportId: packet.teleportId,
+    timestamp: Date.now(),
+  };
+}
+
+export function offlineUuid(username) {
+  const ns = Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex");
+  const hash = crypto.createHash("md5").update(ns).update(String(username), "utf8").digest();
+  hash[6] = (hash[6] & 0x0f) | 0x30;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const h = hash.toString("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+const GAMEMODES = ["survival", "creative", "adventure", "spectator"];
+export function gamemodeName(v) {
+  if (typeof v === "string") return v.toLowerCase();
+  if (typeof v === "number" && GAMEMODES[Math.trunc(v)]) return GAMEMODES[Math.trunc(v)];
+  return null;
+}
+
+export function classifyFatal(text) {
+  const t = String(text ?? "").toLowerCase();
+  return /identity.?mismatch|username.?mismatch|invalid session|authentication.*fail|failed to authenticate|banned|whitelist|outdated|only premium|already connected|logged in from another location|duplicate/.test(t);
+}
+
+function sanitizeForLog(value) {
+  if (Array.isArray(value)) return value.map(sanitizeForLog);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/token|password|secret|authorization/i.test(k)) continue;
+      out[k] = sanitizeForLog(v);
+    }
+    return out;
+  }
+  if (typeof value === "string" && value.length > 500) return value.slice(0, 500);
+  return value;
+}
+
+/** Seed prismarine-auth's Live cache from MC_REFRESH_TOKEN if no cached refresh token exists. */
+export function seedLiveAuthCache(profilesFolder, username, refreshToken) {
+  if (!refreshToken || !username) return { seeded: false, reason: "no_token" };
+  fs.mkdirSync(profilesFolder, { recursive: true });
+  const hash = crypto.createHash("sha1").update(String(username), "binary").digest("hex").substr(0, 6);
+  const file = path.join(profilesFolder, `${hash}_live-cache.json`);
+  try {
+    if (fs.existsSync(file)) {
+      const cached = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (cached?.token?.refresh_token) return { seeded: false, reason: "cache_present", file };
+    }
+  } catch { /* rewrite below */ }
+  fs.writeFileSync(file, JSON.stringify({
+    token: { refresh_token: refreshToken, access_token: "", expires_in: 0, obtainedOn: 0 },
+  }), { mode: 0o600 });
+  return { seeded: true, file };
+}
+
+export function loadConfigFromEnv() {
+  const req = (name) => {
+    const v = process.env[name];
+    if (!v) { console.error(`[worker] Missing required environment variable: ${name}`); process.exit(1); }
+    return v;
+  };
+  const int = (name, d) => process.env[name] ? parseInt(process.env[name], 10) : d;
+  const float = (name, d) => process.env[name] ? parseFloat(process.env[name]) : d;
+  const bool = (name, d) => process.env[name] === undefined ? d : (process.env[name] === "true" || process.env[name] === "1");
+  const cfg = {
+    ...DEFAULTS,
+    host: req("MC_HOST"),
+    port: int("MC_PORT", DEFAULTS.port),
+    username: process.env.MC_USERNAME || DEFAULTS.username,
+    auth: process.env.MC_AUTH || DEFAULTS.auth,
+    version: process.env.MC_VERSION || null,
+    backendUrl: req("BACKEND_URL"),
+    backendToken: req("BACKEND_API_TOKEN"),
+    refreshToken: process.env.MC_REFRESH_TOKEN || null,
+    clientId: process.env.CLIENT_ID || DEFAULTS.clientId,
+    heartbeatMs: int("HEARTBEAT_MS", DEFAULTS.heartbeatMs),
+    pollIntervalMs: int("POLL_INTERVAL_MS", DEFAULTS.pollIntervalMs),
+    keepAlive: bool("KEEP_ALIVE", true),
+    checkTimeoutInterval: int("CHECK_TIMEOUT_INTERVAL", DEFAULTS.checkTimeoutInterval),
+    stallTimeoutMs: int("STALL_TIMEOUT_MS", DEFAULTS.stallTimeoutMs),
+    connectTimeoutMs: int("CONNECT_TIMEOUT_MS", DEFAULTS.connectTimeoutMs),
+    playTimeoutMs: int("PLAY_TIMEOUT_MS", DEFAULTS.playTimeoutMs),
+    reconnectBaseMs: int("RECONNECT_BASE_MS", DEFAULTS.reconnectBaseMs),
+    maxReconnectDelayMs: int("MAX_RECONNECT_DELAY_MS", DEFAULTS.maxReconnectDelayMs),
+    handoffTimeoutMs: int("HANDOFF_TIMEOUT_MS", DEFAULTS.handoffTimeoutMs),
+    positionToleranceBlocks: float("POSITION_TOLERANCE_BLOCKS", DEFAULTS.positionToleranceBlocks),
+    yawToleranceDeg: float("YAW_TOLERANCE_DEG", DEFAULTS.yawToleranceDeg),
+    pitchToleranceDeg: float("PITCH_TOLERANCE_DEG", DEFAULTS.pitchToleranceDeg),
+    positionSettleMs: int("POSITION_SETTLE_MS", DEFAULTS.positionSettleMs),
+    positionVerifyTimeoutMs: int("POSITION_VERIFY_TIMEOUT_MS", DEFAULTS.positionVerifyTimeoutMs),
+    positionCorrectionTimeoutMs: int("POSITION_CORRECTION_TIMEOUT_MS", DEFAULTS.positionCorrectionTimeoutMs),
+    lockFile: process.env.LOCK_FILE || DEFAULTS.lockFile,
+    lockEnabled: bool("LOCK_ENABLED", true),
+    stateFile: process.env.WORKER_STATE_FILE || DEFAULTS.stateFile,
+    stateEnabled: bool("WORKER_STATE_ENABLED", true),
+    profilesFolder: process.env.MC_PROFILES_FOLDER || DEFAULTS.profilesFolder,
+  };
+  if (cfg.auth === "microsoft" && !cfg.refreshToken && !process.env.MC_ALLOW_DEVICE_CODE) {
+    console.error("[worker] MC_REFRESH_TOKEN required for microsoft auth (or set MC_ALLOW_DEVICE_CODE=1 for interactive device flow)");
     process.exit(1);
   }
-  return val;
+  return cfg;
 }
 
-const CONFIG = {
-  host: requiredEnv("MC_HOST"),
-  port: Number(process.env.MC_PORT || 25565),
-  username: process.env.MC_USERNAME || "CloudDockWorker",
-  auth: process.env.MC_AUTH || "offline",
-  version: process.env.MC_VERSION || null,
-  backendUrl: process.env.BACKEND_URL || null,
-  backendToken: process.env.BACKEND_API_TOKEN || null,
-  clientId: process.env.CLIENT_ID || "worker-1",
-  heartbeatMs: Number(process.env.HEARTBEAT_MS || 30000),
-  pollIntervalMs: Number(process.env.POLL_INTERVAL_MS || 5000),
-};
+export function createWorker(config, deps = {}) {
+  const cfg = { ...DEFAULTS, ...config };
+  const createClient = deps.createClient || ((opts) => mc.createClient(opts));
+  const fetchImpl = deps.fetchImpl || fetch;
+  const now = deps.now || Date.now;
 
-if (CONFIG.auth === "microsoft" && !process.env.MC_REFRESH_TOKEN) {
-  console.error("[worker] MC_REFRESH_TOKEN required for microsoft auth");
-  process.exit(1);
-}
-
-if (!CONFIG.backendUrl || !CONFIG.backendToken) {
-  console.error("[worker] BACKEND_URL and BACKEND_API_TOKEN required");
-  process.exit(1);
-}
-
-console.log(`[worker] Starting for ${CONFIG.host}:${CONFIG.port} (auth: ${CONFIG.auth})`);
-console.log(`[worker] Backend: ${CONFIG.backendUrl}`);
-
-let currentClient = null;
-let stopped = false;
-let reconnectTimer = null;
-let heartbeatTimer = null;
-let pollTimer = null;
-let currentSessionId = null;
-let reconnectAttempt = 0;
-let isInHandoff = false;
-let handoffSession = null;
-
-async function backendRequest(method, path, body = null) {
-  const url = `${CONFIG.backendUrl}${path}`;
-  const headers = {
-    "content-type": "application/json",
-    authorization: `Bearer ${CONFIG.backendToken}`,
+  const w = {
+    config: cfg,
+    state: WorkerState.POLLING,
+    client: null,
+    stopped: false,
+    generation: 0,
+    session: null,       // pending/session object from backend
+    ownerClientId: null,
+    sessionId: null,
+    claimId: null,
+    expectedIdentity: null,
+    targetPosition: null,
+    lastKnownPosition: null,
+    currentDimension: null,
+    currentGamemode: null,
+    playJoined: false,
+    loginSeen: false,
+    identityVerified: false,
+    readyReported: false,
+    needsVerification: false,
+    positionResolved: false,
+    positionVerified: false,
+    correctionAttempted: false,
+    correctionPacketSeen: false,
+    handoffDeadline: 0,
+    reconnectAttempt: 0,
+    fatalGeneration: -1,
+    handoffFailed: false,
+    timers: { poll: null, heartbeat: null, reconnect: null, play: null, settle: null, verifyTimeout: null, correction: null, watchdog: null },
+    pollInFlight: false,
+    connectInFlight: false,
+    lastPacketAt: now(),
+    lastKeepAliveAt: now(),
+    lockAcquired: false,
   };
-  const options = { method, headers, signal: AbortSignal.timeout(10000) };
-  if (body !== null) options.body = JSON.stringify(body);
-  const res = await fetch(url, options);
-  if (!res.ok) {
+
+  function log(event, data = {}) {
+    const safe = sanitizeForLog({ timestamp: new Date().toISOString(), event, workerId: cfg.clientId, ...data });
+    (deps.logger || console.log)(JSON.stringify(safe));
+  }
+  w.log = log;
+
+  function setState(s) {
+    if (w.state !== s) { const from = w.state; w.state = s; log("STATE_CHANGE", { from, to: s }); }
+  }
+  w.setState = setState;
+
+  function ownerId() {
+    return w.session?.clientId || w.ownerClientId || cfg.clientId;
+  }
+  function workerBody(extra = {}) {
+    return { clientId: ownerId(), workerId: cfg.clientId, ...(w.claimId ? { claimId: w.claimId } : {}), ...extra };
+  }
+
+  async function backendRequest(method, p, body = null) {
+    const url = `${String(cfg.backendUrl).replace(/\/+$/, "")}${p}`;
+    const res = await fetchImpl(url, {
+      method,
+      headers: { "content-type": "application/json", authorization: `Bearer ${cfg.backendToken}` },
+      body: body === null ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
     const text = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${text}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}${text ? `: ${String(text).slice(0, 200)}` : ""}`);
+    return text ? JSON.parse(text) : null;
   }
-  const text = await res.text();
-  return text ? JSON.parse(text) : null;
-}
+  w.backendRequest = backendRequest;
 
-async function reportHeartbeat(sessionId, status) {
-  try {
-    await backendRequest("POST", `/api/v1/sessions/${sessionId}/heartbeat`, {
-      clientId: CONFIG.clientId,
-      status,
-    });
-  } catch (err) {
-    console.warn(`[worker] Heartbeat failed: ${err.message}`);
+  async function heartbeat(status, extra = {}) {
+    if (!w.sessionId) return;
+    try {
+      await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/heartbeat`, workerBody({
+        status,
+        minecraftState: w.state,
+        position: w.lastKnownPosition ? {
+          x: w.lastKnownPosition.x, y: w.lastKnownPosition.y, z: w.lastKnownPosition.z,
+          yaw: w.lastKnownPosition.yaw, pitch: w.lastKnownPosition.pitch,
+          dimension: w.lastKnownPosition.dimension || w.currentDimension,
+          gameMode: w.currentGamemode,
+          health: w.lastKnownPosition.health, food: w.lastKnownPosition.food,
+        } : undefined,
+        positionVerified: w.positionVerified,
+        identityVerified: w.identityVerified,
+        ...extra,
+      }));
+    } catch (e) { log("HEARTBEAT_FAILED", { sessionId: w.sessionId, error: e.message }); }
   }
-}
+  w.heartbeat = heartbeat;
 
-async function reportHandoffWorkerReady(sessionId) {
-  try {
-    await backendRequest("POST", `/api/v1/sessions/${sessionId}/handoff/worker_ready`, {
-      clientId: CONFIG.clientId,
-    });
-  } catch (err) {
-    console.warn(`[worker] worker_ready failed: ${err.message}`);
-  }
-}
-
-async function reportHandoffVerify(sessionId) {
-  try {
-    await backendRequest("POST", `/api/v1/sessions/${sessionId}/handoff/verify`, {
-      clientId: CONFIG.clientId,
-    });
-  } catch (err) {
-    console.warn(`[worker] verify failed: ${err.message}`);
-  }
-}
-
-async function reportHandoffFail(sessionId, error) {
-  try {
-    await backendRequest("POST", `/api/v1/sessions/${sessionId}/handoff/fail`, {
-      clientId: CONFIG.clientId,
-      error,
-    });
-  } catch (err) {
-    console.warn(`[worker] fail report failed: ${err.message}`);
-  }
-}
-
-async function pollPendingHandoff() {
-  if (isInHandoff || stopped) return;
-  try {
-    const res = await backendRequest("GET", `/api/v1/sessions/worker/pending?serverAddress=${encodeURIComponent(`${CONFIG.host}:${CONFIG.port}`)}`);
-    if (res.pending && res.session) {
-      console.log(`[worker] Found pending handoff: ${res.session.id}`);
-      await startHandoff(res.session);
-    }
-  } catch (err) {
-    console.warn(`[worker] Poll error: ${err.message}`);
-  }
-}
-
-async function startHandoff(session) {
-  if (isInHandoff) return;
-  isInHandoff = true;
-  handoffSession = session;
-  currentSessionId = session.id;
-
-  console.log(`[worker] Starting handoff for session ${session.id}`);
-
-  // Update backend: worker is authenticating
-  try {
-    await backendRequest("POST", `/api/v1/sessions/${session.id}/heartbeat`, {
-      clientId: CONFIG.clientId,
-      status: "remote_authenticating",
-    });
-  } catch {}
-
-  connectToServer(session);
-}
-
-function connectToServer(session) {
-  if (stopped) return;
-
-  const options = {
-    host: CONFIG.host,
-    port: CONFIG.port,
-    username: CONFIG.username,
-    auth: CONFIG.auth,
-    version: CONFIG.version,
-  };
-
-  if (CONFIG.auth === "microsoft" && process.env.MC_REFRESH_TOKEN) {
-    options.refreshToken = process.env.MC_REFRESH_TOKEN;
+  function heartbeatStatus() {
+    if (w.positionVerified) return "cloud_active";
+    // Do not let a heartbeat jump the backend past worker_ready.
+    if (w.sessionId && w.needsVerification && !w.readyReported) return "remote_authenticating";
+    return "remote_established";
   }
 
-  // If playerState provided, we may need to handle position/entity state
-  // minecraft-protocol doesn't directly support setting initial position
-  // The server will spawn us at default spawn; we can teleport after join if needed
-
-  try {
-    currentClient = mc.createClient(options);
-  } catch (err) {
-    console.error(`[worker] Failed to create client: ${err.message}`);
-    isInHandoff = false;
-    handoffSession = null;
-    scheduleReconnect();
-    return;
+  function startHeartbeat() {
+    stopTimer("heartbeat");
+    w.timers.heartbeat = setInterval(() => { void heartbeat(heartbeatStatus()); }, cfg.heartbeatMs);
+    w.timers.heartbeat.unref?.();
+    void heartbeat(heartbeatStatus());
+  }
+  function stopTimer(name) {
+    const t = w.timers[name];
+    if (t) { clearTimeout(t); clearInterval(t); w.timers[name] = null; }
+  }
+  function clearConnectionTimers() {
+    for (const n of ["play", "settle", "verifyTimeout", "correction"]) stopTimer(n);
   }
 
-  let readyFired = false;
-  let loginHandled = false;
+  function saveState() {
+    if (!cfg.stateEnabled || !cfg.stateFile || !w.sessionId) return;
+    try {
+      const tmp = `${cfg.stateFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({
+        sessionId: w.sessionId, ownerClientId: ownerId(), workerId: cfg.clientId,
+        claimId: w.claimId, serverAddress: `${cfg.host}:${cfg.port}`,
+        playerState: w.session?.playerState || null,
+        positionVerified: w.positionVerified, updatedAt: new Date().toISOString(),
+      }));
+      fs.renameSync(tmp, cfg.stateFile);
+    } catch (e) { log("STATE_SAVE_FAILED", { error: e.message }); }
+  }
+  function clearState() {
+    if (!cfg.stateEnabled || !cfg.stateFile) return;
+    try { if (fs.existsSync(cfg.stateFile)) fs.unlinkSync(cfg.stateFile); } catch {}
+  }
+  function loadState() {
+    if (!cfg.stateEnabled || !cfg.stateFile) return null;
+    try {
+      if (!fs.existsSync(cfg.stateFile)) return null;
+      return JSON.parse(fs.readFileSync(cfg.stateFile, "utf8"));
+    } catch { return null; }
+  }
 
-  const handleLogin = () => {
-    if (loginHandled || stopped) return;
-    loginHandled = true;
-    console.log(`[worker] Logged in as ${CONFIG.username} on ${CONFIG.host}:${CONFIG.port}`);
-    reconnectAttempt = 0;
-
-    if (isInHandoff && handoffSession) {
-      // Report worker_ready to backend
-      reportHandoffWorkerReady(handoffSession.id).then(() => {
-        // After a short delay, verify player is in player list
-        setTimeout(() => {
-          if (currentClient && !stopped) {
-            reportHandoffVerify(handoffSession.id);
-          }
-        }, 2000);
+  async function claimHandoff(session) {
+    try {
+      const res = await backendRequest("POST", `/api/v1/sessions/${session.id}/handoff/claim`, {
+        clientId: session.clientId, workerId: cfg.clientId,
       });
-    } else {
-      // Normal connection - just heartbeat
-      if (heartbeatTimer) clearInterval(heartbeatTimer);
-      heartbeatTimer = setInterval(() => {
-        if (currentSessionId) reportHeartbeat(currentSessionId, "connected");
-      }, CONFIG.heartbeatMs);
-      heartbeatTimer.unref?.();
+      if (res?.claimed && res.claimId) {
+        w.claimId = res.claimId;
+        log("WORKER_CLAIMED", { sessionId: session.id, claimId: res.claimId });
+        return true;
+      }
+      log("CLAIM_FAILED", { sessionId: session.id, response: res });
+      return false;
+    } catch (e) {
+      log("CLAIM_ERROR", { sessionId: session.id, error: e.message });
+      return false;
     }
-  };
+  }
 
-  // minecraft-protocol events
-  currentClient.on("playerJoin", handleLogin);
-  currentClient.on("state", (newState) => {
-    if (newState === "play") handleLogin();
-  });
+  async function releaseClaim() {
+    if (!w.sessionId || !w.claimId) return;
+    try {
+      await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/release`, workerBody());
+      log("CLAIM_RELEASED", { sessionId: w.sessionId });
+    } catch (e) { log("CLAIM_RELEASE_ERROR", { sessionId: w.sessionId, error: e.message }); }
+    w.claimId = null;
+  }
 
-  currentClient.on("error", (err) => {
-    console.error(`[worker] Client error: ${err.message}`);
-  });
+  async function reportReady() {
+    if (!w.sessionId || w.readyReported) return;
+    w.readyReported = true;
+    try {
+      await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/worker_ready`, workerBody());
+      log("WORKER_READY_SENT", { sessionId: w.sessionId });
+    } catch (e) { log("WORKER_READY_FAILED", { sessionId: w.sessionId, error: e.message }); }
+  }
 
-  currentClient.on("end", (reason) => {
-    console.log(`[worker] Connection ended: ${reason ?? "unknown"}`);
-    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-    if (isInHandoff) {
-      // Handoff failed - report to backend
-      reportHandoffFail(handoffSession?.id ?? currentSessionId, `disconnected: ${reason ?? "unknown"}`);
-      isInHandoff = false;
-      handoffSession = null;
+  function verificationPayload(preserved, reason) {
+    const delta = w.targetPosition && w.lastKnownPosition ? positionDelta(w.targetPosition, w.lastKnownPosition) : null;
+    return {
+      positionPreserved: preserved,
+      ...(reason ? { reason } : {}),
+      expected: w.targetPosition,
+      actual: w.lastKnownPosition,
+      deltaBlocks: delta?.distance,
+      yawDelta: delta?.yawDelta,
+      pitchDelta: delta?.pitchDelta,
+      identity: {
+        uuid: w.client?.uuid || null,
+        expectedUuid: expectedUuidForMode(),
+        authMode: cfg.auth,
+        username: w.client?.username || null,
+        verified: w.identityVerified,
+      },
+    };
+  }
+
+  async function reportVerify() {
+    if (!w.sessionId) return;
+    try {
+      await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/verify`, workerBody({
+        verification: verificationPayload(true),
+      }));
+      log("HANDOFF_COMPLETED", { sessionId: w.sessionId, positionVerified: true });
+      saveState();
+    } catch (e) { log("VERIFY_FAILED", { sessionId: w.sessionId, error: e.message }); }
+  }
+
+  async function failHandoff(error, { verification = null, endClient = true } = {}) {
+    if (!w.sessionId || w.handoffFailed) return;
+    w.handoffFailed = true;
+    w.needsVerification = false;
+    w.positionResolved = true;
+    const failedSessionId = w.sessionId;
+    const failedClaimId = w.claimId;
+    log("HANDOFF_FAILED", { sessionId: failedSessionId, error });
+    try {
+      await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/fail`, workerBody({
+        error: String(error).slice(0, 500),
+        ...(verification ? { verification } : {}),
+      }));
+    } catch (e) { log("HANDOFF_FAIL_REPORT_FAILED", { error: e.message }); }
+    const sessionId = w.sessionId;
+    w.needsVerification = false;
+    w.positionResolved = true;
+    clearConnectionTimers();
+    await releaseClaim();
+    clearState();
+    w.session = null; w.sessionId = null; w.ownerClientId = null;
+    if (endClient) { try { w.client?.end("handoff_failed"); } catch {} }
+    void sessionId;
+  }
+  w.failHandoff = failHandoff;
+
+  function expectedUuidForMode() {
+    if (!w.expectedIdentity?.username && !w.expectedIdentity?.uuid) return null;
+    if (cfg.auth === "microsoft") return w.expectedIdentity?.uuid || null;
+    if (w.expectedIdentity?.username) return offlineUuid(w.expectedIdentity.username);
+    return w.expectedIdentity?.uuid || null;
+  }
+
+  function verifyIdentity() {
+    const expUser = w.expectedIdentity?.username;
+    const expUuid = expectedUuidForMode();
+    const actualUser = w.client?.username;
+    const actualUuid = w.client?.uuid;
+    if (expUser && actualUser && expUser.toLowerCase() !== String(actualUser).toLowerCase()) {
+      log("IDENTITY_MISMATCH", { expectedUsername: expUser, actualUsername: actualUser });
+      return false;
     }
-    scheduleReconnect();
-  });
-
-  currentClient.on("kicked", (reason) => {
-    console.log(`[worker] Kicked: ${reason}`);
-  });
-
-  currentClient.on("chat", (msg) => {
-    // Could handle server commands here if needed
-    console.log(`[worker] Chat: ${JSON.stringify(msg)}`);
-  });
-
-  // Handle player spawn - we're in the world
-  currentClient.on("spawn", () => {
-    console.log("[worker] Player spawned in world");
-    if (isInHandoff && handoffSession?.playerState) {
-      // If playerState has position, we could teleport
-      // But this requires server permissions (creative/op)
-      // For now, just log it
-      console.log("[worker] Player state available:", JSON.stringify(handoffSession.playerState));
+    if (expUuid && actualUuid && expUuid.replace(/-/g, "").toLowerCase() !== String(actualUuid).replace(/-/g, "").toLowerCase()) {
+      log("IDENTITY_MISMATCH", { expectedUuid: expUuid, actualUuid });
+      return false;
     }
-  });
+    if (expUser || expUuid) w.identityVerified = true;
+    return true;
+  }
+
+  function captureSpawnInfo(worldState) {
+    if (!worldState) return;
+    if (worldState.name) w.currentDimension = worldState.name;
+    const gm = gamemodeName(worldState.gamemode);
+    if (gm) w.currentGamemode = gm;
+    if (w.lastKnownPosition) w.lastKnownPosition.dimension = w.currentDimension;
+  }
+
+  function evaluatePosition(source) {
+    if (!w.needsVerification || w.positionResolved) return;
+    if (!w.targetPosition) {
+      // No captured target (recovery without playerState): server position is the record.
+      if (w.lastKnownPosition) {
+        w.positionVerified = true;
+        w.positionResolved = true;
+        log("POSITION_VERIFIED", { source, note: "no_target_captured" });
+        void reportVerify();
+      }
+      return;
+    }
+    if (!w.lastKnownPosition) return;
+    const delta = positionDelta(w.targetPosition, w.lastKnownPosition);
+    log("POSITION_RECEIVED", {
+      source,
+      expected: w.targetPosition,
+      actual: w.lastKnownPosition,
+      deltaBlocks: delta.distance, yawDelta: delta.yawDelta, pitchDelta: delta.pitchDelta,
+      dimensionMatch: delta.dimensionMatch,
+    });
+    if (!delta.dimensionMatch) {
+      const verification = verificationPayload(false, "dimension_mismatch");
+      void failHandoff(`dimension_mismatch: expected ${w.targetPosition.dimension}, got ${w.lastKnownPosition.dimension}`, { verification });
+      return;
+    }
+    const ok = delta.distance <= cfg.positionToleranceBlocks &&
+      delta.yawDelta <= cfg.yawToleranceDeg && delta.pitchDelta <= cfg.pitchToleranceDeg;
+    if (ok) {
+      w.positionVerified = true;
+      w.positionResolved = true;
+      clearConnectionTimers();
+      setState(WorkerState.ACTIVE);
+      log("POSITION_VERIFIED", { deltaBlocks: delta.distance, yawDelta: delta.yawDelta, pitchDelta: delta.pitchDelta });
+      void reportVerify();
+      return;
+    }
+    if (!w.correctionAttempted) {
+      w.correctionAttempted = true;
+      w.correctionPacketSeen = false;
+      log("POSITION_MISMATCH_CORRECTION", { deltaBlocks: delta.distance, yawDelta: delta.yawDelta, pitchDelta: delta.pitchDelta });
+      try {
+        w.client.write("position_look", {
+          x: w.targetPosition.x, y: w.targetPosition.y, z: w.targetPosition.z,
+          yaw: w.targetPosition.yaw ?? 0, pitch: w.targetPosition.pitch ?? 0,
+          flags: { onGround: true, hasHorizontalCollision: false },
+        });
+      } catch (e) {
+        void failHandoff(`position_correction_failed: ${e.message}`, { verification: verificationPayload(false, "correction_write_failed") });
+        return;
+      }
+      // Require an authoritative follow-up position packet; silence is not proof.
+      w.timers.correction = setTimeout(() => {
+        if (!w.positionResolved) {
+          void failHandoff("position_correction_unconfirmed", { verification: verificationPayload(false, "correction_unconfirmed") });
+        }
+      }, cfg.positionCorrectionTimeoutMs);
+      w.timers.correction.unref?.();
+      return;
+    }
+    // A post-correction authoritative packet still mismatches: server rejected/overrode it.
+    void failHandoff(`position_mismatch: delta=${delta.distance.toFixed(3)}`, { verification: verificationPayload(false, "position_mismatch") });
+  }
+  w.evaluatePosition = evaluatePosition;
+
+  function scheduleSettleEvaluation() {
+    if (!w.needsVerification || w.positionResolved) return;
+    stopTimer("settle");
+    w.timers.settle = setTimeout(() => evaluatePosition("settle"), cfg.positionSettleMs);
+    w.timers.settle.unref?.();
+  }
+
+  function scheduleReconnect() {
+    if (w.stopped || w.timers.reconnect || w.state === WorkerState.SHUTTING_DOWN) return;
+    if (w.fatalGeneration === w.generation) return;
+    if (w.handoffFailed && !w.sessionId) return;
+    setState(WorkerState.BACKOFF);
+    const base = Math.min(cfg.maxReconnectDelayMs, cfg.reconnectBaseMs * 2 ** w.reconnectAttempt);
+    const delay = Math.min(cfg.maxReconnectDelayMs, base + Math.random() * 1000);
+    w.reconnectAttempt += 1;
+    log("RECONNECT_SCHEDULED", { delayMs: Math.round(delay), attempt: w.reconnectAttempt });
+    w.timers.reconnect = setTimeout(() => {
+      w.timers.reconnect = null;
+      if (!w.stopped) connectToServer();
+    }, delay);
+    w.timers.reconnect.unref?.();
+  }
+  w.scheduleReconnect = scheduleReconnect;
+
+  function startWatchdog() {
+    stopTimer("watchdog");
+    w.timers.watchdog = setInterval(() => {
+      if (!w.client || !w.playJoined || w.stopped) return;
+      if (now() - w.lastPacketAt > cfg.stallTimeoutMs) {
+        log("WATCHDOG_TIMEOUT", { lastPacketAgeMs: now() - w.lastPacketAt });
+        try { w.client.end("watchdog_timeout"); } catch {}
+      }
+    }, Math.max(5000, Math.min(30000, cfg.checkTimeoutInterval)));
+    w.timers.watchdog.unref?.();
+  }
+
+  function connectToServer() {
+    if (w.stopped || w.connectInFlight) return;
+    if (w.client) { try { w.client.end("replaced"); } catch {} w.client = null; }
+    const generation = ++w.generation;
+    w.connectInFlight = true;
+    w.playJoined = false;
+    w.loginSeen = false;
+    w.readyReported = false;
+    setState(WorkerState.AUTHENTICATING);
+
+    const authUsername = w.expectedIdentity?.username || cfg.username;
+    if (cfg.auth === "microsoft" && cfg.refreshToken) {
+      try {
+        const seeded = seedLiveAuthCache(cfg.profilesFolder, authUsername, cfg.refreshToken);
+        log("AUTH_CACHE", { seeded: seeded.seeded, reason: seeded.reason });
+      } catch (e) { log("AUTH_CACHE_SEED_FAILED", { error: e.message }); }
+    }
+
+    const options = {
+      host: cfg.host,
+      port: cfg.port,
+      username: authUsername,
+      auth: cfg.auth,
+      version: cfg.version,
+      keepAlive: cfg.keepAlive,
+      checkTimeoutInterval: cfg.checkTimeoutInterval,
+      profilesFolder: cfg.profilesFolder,
+      clientSettings: { viewDistance: 10, enableServerListing: true },
+    };
+    if (cfg.auth === "microsoft" && cfg.refreshToken) options.refreshToken = cfg.refreshToken;
+
+    log("CONNECTING", { host: cfg.host, port: cfg.port, auth: cfg.auth, generation, username: authUsername });
+
+    let client;
+    try {
+      client = createClient(options);
+    } catch (e) {
+      w.connectInFlight = false;
+      log("CLIENT_CREATE_FAILED", { error: e.message, generation });
+      scheduleReconnect();
+      return;
+    }
+    w.client = client;
+    const alive = () => !w.stopped && generation === w.generation && w.client === client;
+
+    const onPlay = () => {
+      if (!alive() || w.playJoined) return;
+      w.playJoined = true;
+      w.connectInFlight = false;
+      w.reconnectAttempt = 0;
+      stopTimer("play");
+      setState(WorkerState.PLAY_JOINED);
+      log("WORKER_PLAY_JOINED", { generation });
+      if (!verifyIdentity() && w.expectedIdentity) {
+        w.fatalGeneration = generation;
+        void failHandoff("identity_mismatch", { endClient: false });
+        try { client.end("identity_mismatch"); } catch {}
+        return;
+      }
+      startHeartbeat();
+      if (w.needsVerification) {
+        void reportReady();
+        setState(WorkerState.POSITION_SYNC);
+        stopTimer("verifyTimeout");
+        w.timers.verifyTimeout = setTimeout(() => {
+          if (alive() && w.needsVerification && !w.positionResolved) {
+            void failHandoff("position_unverified_timeout", { verification: verificationPayload(false, "position_timeout") });
+          }
+        }, cfg.positionVerifyTimeoutMs || cfg.playTimeoutMs);
+        w.timers.verifyTimeout.unref?.();
+        if (w.lastKnownPosition) scheduleSettleEvaluation();
+      }
+    };
+
+    client.on("packet", () => { if (alive()) w.lastPacketAt = now(); });
+    client.on("keep_alive", () => { if (alive()) { w.lastPacketAt = now(); w.lastKeepAliveAt = now(); } });
+    client.on("login", (packet) => {
+      if (!alive()) return;
+      w.loginSeen = true;
+      captureSpawnInfo(packet?.worldState);
+      log("LOGIN_PACKET_RECEIVED", { dimension: w.currentDimension, gamemode: w.currentGamemode });
+      if (!verifyIdentity() && w.expectedIdentity) {
+        w.fatalGeneration = generation;
+        void failHandoff("identity_mismatch", { endClient: false });
+        try { client.end("identity_mismatch"); } catch {}
+      }
+    });
+    client.on("respawn", (packet) => {
+      if (!alive()) return;
+      captureSpawnInfo(packet?.worldState);
+      w.lastKnownPosition = null;
+      log("RESPAWN_RECEIVED", { dimension: w.currentDimension, gamemode: w.currentGamemode });
+      if (w.playerJoinedVerifyPending?.()) scheduleSettleEvaluation();
+    });
+    client.on("game_state_change", (packet) => {
+      if (!alive()) return;
+      if (packet?.reason === "change_game_mode" || packet?.reason === 3) {
+        const gm = gamemodeName(packet.gameMode);
+        if (gm) { w.currentGamemode = gm; log("GAMEMODE_CHANGED", { gameMode: gm }); }
+      }
+    });
+    client.on("update_health", (packet) => {
+      if (!alive() || !w.lastKnownPosition) return;
+      w.lastKnownPosition.health = packet.health;
+      w.lastKnownPosition.food = packet.food;
+    });
+    client.on("position", (packet) => {
+      if (!alive()) return;
+      const applied = applyPositionPacket(w.lastKnownPosition, packet);
+      if (!applied) {
+        log("POSITION_RELATIVE_WITHOUT_BASE", { teleportId: packet.teleportId });
+        return;
+      }
+      applied.dimension = w.currentDimension;
+      applied.gameMode = w.currentGamemode;
+      if (w.lastKnownPosition?.health !== undefined) applied.health = w.lastKnownPosition.health;
+      if (w.lastKnownPosition?.food !== undefined) applied.food = w.lastKnownPosition.food;
+      w.lastKnownPosition = applied;
+      if (packet.teleportId !== undefined) {
+        try { client.write("teleport_confirm", { teleportId: packet.teleportId }); } catch {}
+      }
+      if (w.correctionAttempted && !w.positionResolved) {
+        w.correctionPacketSeen = true;
+        evaluatePosition("post_correction_packet");
+      } else if (w.needsVerification && !w.positionResolved) {
+        scheduleSettleEvaluation();
+      }
+    });
+    client.on("state", (s) => {
+      if (!alive()) return;
+      if (s === "configuration") setState(WorkerState.CONFIGURATION);
+      else if (s === "play") onPlay();
+    });
+    client.on("playerJoin", onPlay);
+    client.on("error", (err) => {
+      if (!alive()) return;
+      log("CLIENT_ERROR", { error: String(err?.message || err).slice(0, 300), generation });
+      w.lastPacketAt = now();
+    });
+    client.on("kicked", (reason) => {
+      if (!alive()) return;
+      log("KICKED", { reason: sanitizeForLog(String(reason).slice(0, 300)), generation });
+      if (classifyFatal(reason)) w.fatalGeneration = generation;
+    });
+    client.on("end", (reason) => {
+      if (generation !== w.generation || w.client !== client) return;
+      w.connectInFlight = false;
+      w.playJoined = false;
+      clearConnectionTimers();
+      stopTimer("heartbeat");
+      log("CONNECTION_ENDED", { reason: String(reason ?? "unknown").slice(0, 200), generation });
+      if (w.stopped) return;
+      const fatal = w.fatalGeneration === generation || classifyFatal(reason);
+      if (w.sessionId && w.needsVerification && !w.positionResolved) {
+        if (fatal) {
+          void failHandoff(`disconnected: ${reason ?? "unknown"}`);
+          return;
+        }
+        if (now() > w.handoffDeadline) {
+          void failHandoff("handoff_timeout_disconnected", { verification: verificationPayload(false, "timeout") });
+          return;
+        }
+        log("HANDOFF_DISCONNECTED_RETRYING", { sessionId: w.sessionId });
+      }
+      scheduleReconnect();
+    });
+
+    stopTimer("play");
+    w.timers.play = setTimeout(() => {
+      if (alive() && !w.playJoined) {
+        log("PLAY_TIMEOUT", { generation });
+        try { client.end("play_timeout"); } catch {}
+      }
+    }, cfg.playTimeoutMs);
+    w.timers.play.unref?.();
+  }
+  w.connectToServer = connectToServer;
+
+  async function startHandoff(session, { alreadyClaimed = false } = {}) {
+    if (w.sessionId || w.connectInFlight) return false;
+    w.session = session;
+    w.sessionId = session.id;
+    w.ownerClientId = session.clientId || null;
+    w.handoffDeadline = now() + cfg.handoffTimeoutMs;
+    w.needsVerification = true;
+    w.handoffFailed = false;
+    w.positionResolved = false;
+    w.positionVerified = false;
+    w.correctionAttempted = false;
+    w.correctionPacketSeen = false;
+    w.readyReported = false;
+    w.identityVerified = false;
+
+    const ps = session.playerState || {};
+    w.expectedIdentity = (ps.uuid || ps.username) ? { uuid: ps.uuid || null, username: ps.username || null } : null;
+    w.targetPosition = (Number.isFinite(ps.x) && Number.isFinite(ps.y) && Number.isFinite(ps.z)) ? {
+      x: ps.x, y: ps.y, z: ps.z, yaw: ps.yaw ?? 0, pitch: ps.pitch ?? 0,
+      dimension: ps.dimension || null, gameMode: gamemodeName(ps.gameMode),
+    } : null;
+    w.lastKnownPosition = null;
+    log("HANDOFF_STARTED", { sessionId: session.id, targetPosition: w.targetPosition, expectedIdentity: w.expectedIdentity });
+    saveState();
+    if (!alreadyClaimed) {
+      w.claimId = null;
+      // Claim is normally done by pollOnce before startHandoff; keep a direct-path claim attempt.
+    }
+    setState(WorkerState.CLAIMED);
+    connectToServer();
+    return true;
+  }
+  w.startHandoff = startHandoff;
+
+  async function pollOnce() {
+    if (w.pollInFlight || w.stopped || w.sessionId || w.connectInFlight || w.state === WorkerState.PLAY_JOINED || w.state === WorkerState.POSITION_SYNC || w.state === WorkerState.ACTIVE) return;
+    w.pollInFlight = true;
+    try {
+      const res = await backendRequest("GET", `/api/v1/sessions/worker/pending?serverAddress=${encodeURIComponent(`${cfg.host}:${cfg.port}`)}`);
+      if (res?.pending && res.session) {
+        const claimed = await claimHandoff(res.session);
+        if (claimed) await startHandoff(res.session, { alreadyClaimed: true });
+      }
+    } catch (e) {
+      log("POLL_ERROR", { error: e.message });
+    } finally {
+      w.pollInFlight = false;
+    }
+  }
+  w.pollOnce = pollOnce;
+
+  async function recoverFromState() {
+    const saved = loadState();
+    if (!saved?.sessionId) return false;
+    try {
+      const s = await backendRequest("GET", `/api/v1/sessions/${saved.sessionId}?clientId=${encodeURIComponent(saved.ownerClientId || cfg.clientId)}`);
+      if (!s || (s.serverAddress && s.serverAddress !== `${cfg.host}:${cfg.port}`)) { clearState(); return false; }
+      if (["handoff_failed", "disconnected"].includes(s.status)) { clearState(); return false; }
+      const session = { ...s, playerState: s.playerState || saved.playerState };
+      w.claimId = saved.claimId || null;
+      w.session = session;
+      w.sessionId = s.id;
+      w.ownerClientId = s.clientId;
+      const ps = session.playerState || {};
+      w.expectedIdentity = (ps.uuid || ps.username) ? { uuid: ps.uuid || null, username: ps.username || null } : null;
+      w.targetPosition = Number.isFinite(ps.x) ? { x: ps.x, y: ps.y, z: ps.z, yaw: ps.yaw ?? 0, pitch: ps.pitch ?? 0, dimension: ps.dimension || null, gameMode: gamemodeName(ps.gameMode) } : null;
+      w.needsVerification = !(s.status === "cloud_active" || s.status === "local_disconnected" || s.verification?.positionPreserved === true);
+      w.positionVerified = s.verification?.positionPreserved === true;
+      w.positionResolved = !w.needsVerification;
+      w.handoffDeadline = now() + cfg.handoffTimeoutMs;
+      log("SESSION_RECOVERED", { sessionId: s.id, backendStatus: s.status, needsVerification: w.needsVerification });
+      if (["handoff_preparing", "remote_authenticating", "remote_established"].includes(s.status)) {
+        const claimed = await claimHandoff(session);
+        if (!claimed && s.status !== "remote_established") return false;
+      }
+      setState(WorkerState.CLAIMED);
+      connectToServer();
+      return true;
+    } catch (e) {
+      log("SESSION_RECOVERY_FAILED", { error: e.message });
+      clearState();
+      return false;
+    }
+  }
+
+  function acquireLockSync() {
+    try {
+      const fd = fs.openSync(cfg.lockFile, "wx");
+      fs.writeSync(fd, `${process.pid}\n${Date.now()}\n`);
+      fs.closeSync(fd);
+      w.lockAcquired = true;
+      log("LOCK_ACQUIRED", { lockFile: cfg.lockFile });
+      return true;
+    } catch (e) {
+      if (e.code !== "EEXIST") { log("LOCK_FAILED", { error: e.message }); return false; }
+      try {
+        const content = fs.readFileSync(cfg.lockFile, "utf8");
+        const [pidStr, tsStr] = content.trim().split("\n");
+        const pid = parseInt(pidStr, 10);
+        const ts = parseInt(tsStr, 10);
+        let alive = false;
+        try { process.kill(pid, 0); alive = true; } catch {}
+        if (!alive || Date.now() - ts > 2 * 60 * 60 * 1000) {
+          log("STALE_LOCK_DETECTED", { pid, timestamp: ts });
+          fs.unlinkSync(cfg.lockFile);
+          return acquireLockSync();
+        }
+      } catch {}
+      log("LOCK_FAILED", { error: "another worker instance holds the lock" });
+      return false;
+    }
+  }
+  function releaseLockSync() {
+    if (!w.lockAcquired) return;
+    try {
+      if (fs.existsSync(cfg.lockFile)) {
+        const pid = parseInt(fs.readFileSync(cfg.lockFile, "utf8").trim().split("\n")[0], 10);
+        if (pid === process.pid) fs.unlinkSync(cfg.lockFile);
+      }
+    } catch {}
+    w.lockAcquired = false;
+  }
+
+  async function start() {
+    if (cfg.lockEnabled && !acquireLockSync()) throw new Error("worker lock already held");
+    stopTimer("poll");
+    w.timers.poll = setInterval(() => { void pollOnce(); }, cfg.pollIntervalMs);
+    w.timers.poll.unref?.();
+    stopTimer("watchdog");
+    w.timers.watchdog = setInterval(() => {
+      if (w.client && w.playJoined && !w.stopped && now() - w.lastPacketAt > cfg.stallTimeoutMs) {
+        log("WATCHDOG_TIMEOUT", { lastPacketAgeMs: now() - w.lastPacketAt });
+        try { w.client.end("watchdog_timeout"); } catch {}
+      }
+    }, Math.max(5000, Math.min(30000, cfg.checkTimeoutInterval)));
+    w.timers.watchdog.unref?.();
+    const recovered = await recoverFromState();
+    if (!recovered) void pollOnce();
+    log("WORKER_STARTED", { host: cfg.host, port: cfg.port, auth: cfg.auth, recovered });
+    return w;
+  }
+  w.start = start;
+
+  async function stop() {
+    if (w.stopped) return;
+    w.stopped = true;
+    w.generation++;
+    setState(WorkerState.SHUTTING_DOWN);
+    for (const n of Object.keys(w.timers)) stopTimer(n);
+    clearConnectionTimers();
+    if (w.sessionId) {
+      try { await heartbeat("disconnected"); } catch {}
+    }
+    await releaseClaim();
+    clearState();
+    try { w.client?.quit?.("ServerDock Cloud worker stopping"); } catch {}
+    try { w.client?.end?.(); } catch {}
+    w.client = null;
+    releaseLockSync();
+    log("WORKER_STOPPED", {});
+  }
+  w.stop = stop;
+
+  return w;
 }
 
-function scheduleReconnect() {
-  if (stopped || reconnectTimer) return;
-  const delay = Math.min(30000, 1000 * 2 ** reconnectAttempt);
-  reconnectAttempt += 1;
-  console.log(`[worker] Reconnect scheduled in ${delay}ms (attempt ${reconnectAttempt})`);
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    if (isInHandoff) {
-      // Handoff was in progress, restart it
-      connectToServer(handoffSession);
-    } else {
-      // Normal reconnect
-      connectToServer(null);
-    }
-  }, delay);
-  reconnectTimer.unref?.();
+export function loadConfigFromEnvAndCreateWorker(deps = {}) {
+  return createWorker(loadConfigFromEnv(), deps);
 }
 
-function startPolling() {
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(pollPendingHandoff, CONFIG.pollIntervalMs);
-  pollTimer.unref?.();
-  // Initial poll
-  pollPendingHandoff();
+const isMain = (() => {
+  try {
+    const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
+    return entry.endsWith(`${path.sep}worker.mjs`) || entry.endsWith("/worker.mjs");
+  } catch { return false; }
+})();
+
+if (isMain) {
+  const worker = loadConfigFromEnvAndCreateWorker();
+  const shutdown = () => { void worker.stop().finally(() => process.exit(0)); };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
+  worker.start().then(() => {
+    // Keep the process alive even if all timers were unref'd during idle polling.
+    setInterval(() => {}, 1000);
+  }).catch((e) => { console.error("[worker] Fatal:", e?.message || e); process.exit(1); });
 }
-
-function stop() {
-  stopped = true;
-  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  try { currentClient?.quit("ServerDock Cloud worker stopping"); } catch {}
-  try { currentClient?.end(); } catch {}
-  currentClient = null;
-  console.log("[worker] Stopped");
-}
-
-// Start
-startPolling();
-
-// Graceful shutdown
-const shutdown = () => {
-  console.log("[worker] Shutdown signal received");
-  stop();
-  setTimeout(() => process.exit(0), 500);
-};
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
-
-// Keep process alive
-setInterval(() => {}, 1000);

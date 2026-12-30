@@ -5,3 +5,4 @@ mod/run/
 *.log
 .DS_Store
 .env
+.github/workflows/
