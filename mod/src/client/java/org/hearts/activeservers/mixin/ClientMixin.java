@@ -70,7 +70,7 @@ public abstract class ClientMixin {
     }
 
     @Inject(method={"setWorld"}, at={@At(value="HEAD")}, cancellable=true)
-    private void activeServers$rendererWorld(ClientWorld world, boolean stopSounds, CallbackInfo ci) {
+    private void activeServers$rendererWorld(ClientWorld world, CallbackInfo ci) {
         if (Sessions.background()) {
             ci.cancel();
         }
