@@ -369,7 +369,7 @@ test("handoff: already-logged-on rejection waits for local disconnect then rejoi
     { host: "mc.example.net", port: 25565 }, playerState,
   );
   const clients = [];
-  const worker = createWorker(workerConfig(base, { waitingPollMs: 100 }), {
+  const worker = createWorker(workerConfig(base, { waitingPollMs: 100, sequentialRetryBaseMs: 100, sequentialRetryMaxMs: 200 }), {
     createClient: () => {
       const c = new FakeClient({ uuid: offlineUuid(username), username });
       clients.push(c);

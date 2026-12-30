@@ -21,6 +21,13 @@ const DEFAULTS = {
   pollIntervalMs: 2000,
   authWaitMs: 300000,
   waitingPollMs: 1000,
+  // Sequential takeover retries: delay grows per duplicate-login rejection
+  // (10s, 20s, 30s, 40s...) because proxies like Pika keep the old session
+  // "already logged on" for >10s after the local client disconnects, and
+  // hammering reconnects only trips Mojang/server rate limits.
+  sequentialRetryBaseMs: 10000,
+  sequentialRetryMaxMs: 40000,
+  maxSequentialAttempts: 8,
   keepAlive: true,
   checkTimeoutInterval: 30000,
   stallTimeoutMs: 90000,
@@ -202,6 +209,9 @@ export function loadConfigFromEnv() {
     pollIntervalMs: int("POLL_INTERVAL_MS", DEFAULTS.pollIntervalMs),
     authWaitMs: int("AUTH_WAIT_MS", DEFAULTS.authWaitMs),
     waitingPollMs: int("WAITING_POLL_MS", DEFAULTS.waitingPollMs),
+    sequentialRetryBaseMs: int("SEQUENTIAL_RETRY_BASE_MS", DEFAULTS.sequentialRetryBaseMs),
+    sequentialRetryMaxMs: int("SEQUENTIAL_RETRY_MAX_MS", DEFAULTS.sequentialRetryMaxMs),
+    maxSequentialAttempts: int("MAX_SEQUENTIAL_ATTEMPTS", DEFAULTS.maxSequentialAttempts),
     keepAlive: bool("KEEP_ALIVE", true),
     checkTimeoutInterval: int("CHECK_TIMEOUT_INTERVAL", DEFAULTS.checkTimeoutInterval),
     stallTimeoutMs: int("STALL_TIMEOUT_MS", DEFAULTS.stallTimeoutMs),
@@ -641,7 +651,8 @@ export function createWorker(config, deps = {}) {
   w.scheduleReconnect = scheduleReconnect;
 
   // After a duplicate-login rejection: wait (fast poll) until the mod signals
-  // it disconnected locally, then reconnect immediately with no backoff.
+  // it disconnected locally, then reconnect after a growing delay so the
+  // server/proxy has time to drop the old session ("already logged on").
   function startWaitingForLocalDisconnect() {
     if (w.timers.waiting) return;
     const tick = async () => {
@@ -656,7 +667,17 @@ export function createWorker(config, deps = {}) {
         const current = await backendRequest("GET", `/api/v1/sessions/${w.sessionId}?clientId=${encodeURIComponent(ownerId())}`);
         if (!w.waitingForLocalDisconnect) return;
         if (current?.status === "awaiting_worker") {
+          if (!w.sequentialRetryAt) {
+            const delay = Math.min(
+              cfg.sequentialRetryMaxMs || 40000,
+              (cfg.sequentialRetryBaseMs || 10000) * Math.max(1, w.sequentialAttempts || 1),
+            );
+            w.sequentialRetryAt = now() + delay;
+            log("SEQUENTIAL_RETRY_SCHEDULED", { sessionId: w.sessionId, delayMs: delay, attempt: w.sequentialAttempts || 1 });
+          }
+          if (now() < w.sequentialRetryAt) return;
           w.waitingForLocalDisconnect = false;
+          w.sequentialRetryAt = 0;
           stopTimer("waiting");
           w.reconnectAttempt = 0;
           log("LOCAL_DISCONNECTED_SIGNAL_RECEIVED_RECONNECTING", { sessionId: w.sessionId });
@@ -904,12 +925,23 @@ export function createWorker(config, deps = {}) {
       log("LOGIN_DISCONNECT", { reason: sanitizeForLog(reasonText.slice(0, 400)), generation, state: client.state });
       // Duplicate-login rejection (Pika/Velocity style): the server keeps the
       // local connection and refuses this one. Ask the mod to disconnect
-      // itself, wait for its signal, then retry immediately — never fail.
+      // itself, wait for its signal, then retry after a growing delay — the
+      // proxy keeps the old session for a while even after the local client
+      // is gone, so instant retries just loop (and trip rate limits).
       if (w.sessionId && w.needsVerification && !w.positionResolved &&
           /already logged on|already playing|already connected|already online|logged in from another|duplicate/i.test(reasonText)) {
+        w.sequentialAttempts = (w.sequentialAttempts || 0) + 1;
+        w.sequentialRetryAt = 0;
+        if (w.sequentialAttempts > (cfg.maxSequentialAttempts || 8)) {
+          log("SEQUENTIAL_TAKEOVER_EXHAUSTED", { sessionId: w.sessionId, generation, attempts: w.sequentialAttempts });
+          void failHandoff("already_logged_on_persistent", { verification: verificationPayload(false, "already_logged_on_persistent") });
+          return;
+        }
+        // Each rejection buys a fresh handoff window for the next retry.
+        w.handoffDeadline = Math.max(w.handoffDeadline, now() + (cfg.handoffTimeoutMs || 120000));
         w.waitingForLocalDisconnect = true;
         w.duplicateRejected = true;
-        log("WAITING_LOCAL_DISCONNECT", { sessionId: w.sessionId, generation });
+        log("WAITING_LOCAL_DISCONNECT", { sessionId: w.sessionId, generation, attempt: w.sequentialAttempts });
         void (async () => {
           try {
             await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/local_disconnect_required`, workerBody({ reason: "already_logged_on" }));
@@ -986,6 +1018,8 @@ export function createWorker(config, deps = {}) {
     w.sessionReleased = false;
     w.authPending = false;
     w.waitingForLocalDisconnect = false;
+    w.sequentialAttempts = 0;
+    w.sequentialRetryAt = 0;
     w.positionResolved = false;
     w.positionVerified = false;
     w.correctionAttempted = false;

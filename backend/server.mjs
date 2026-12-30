@@ -638,6 +638,12 @@ export function createApp({ token, dataFile } = {}) {
         if (!s || s.clientId !== clientId) return sendError(res, 404, "not_found", "session not found");
         if (workerId && s.workerId && s.workerId !== workerId) return sendError(res, 403, "forbidden", "worker ID mismatch");
         if (claimId && s.claimId && s.claimId !== claimId) return sendError(res, 403, "forbidden", "claim ID mismatch");
+        // Idempotent after the mod already signalled: repeated duplicate-login
+        // rejections during the sequential retry loop must not error (and
+        // must NOT flip the status back — the mod will not signal twice).
+        if (s.status === "awaiting_worker") {
+          return sendJson(res, 200, { ...s, alreadySignal: true });
+        }
         if (!["handoff_preparing", "remote_authenticating", "auth_pending"].includes(s.status)) {
           return sendError(res, 400, "invalid_state", "session not awaiting worker login");
         }
