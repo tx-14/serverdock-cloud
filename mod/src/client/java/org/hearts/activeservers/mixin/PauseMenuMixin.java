@@ -72,7 +72,13 @@ public abstract class PauseMenuMixin extends Screen {
             default -> "";
         };
         if (state == HandoffManager.State.WAITING_WORKER && !HandoffManager.getAuthUserCode().isBlank()) {
-            statusText = "Enter code " + HandoffManager.getAuthUserCode() + " at microsoft.com/link";
+            // Microsoft device-code vs server web-verification (e.g. Pika):
+            // both arrive through the same relay, but only Microsoft wants a code typed in.
+            if (HandoffManager.getAuthVerificationUri().contains("microsoft.com")) {
+                statusText = "Enter code " + HandoffManager.getAuthUserCode() + " at microsoft.com/link";
+            } else {
+                statusText = "Server verification opened in browser - complete it there";
+            }
         }
         int color = switch (state) {
             case COMPLETING -> 0x55FF55;

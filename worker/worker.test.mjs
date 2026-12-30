@@ -463,3 +463,44 @@ test("microsoft device code is relayed to backend for the mod to display", { tim
     fs.rmSync(profilesDir, { recursive: true, force: true });
   }
 });
+
+test("server web-verification challenge is relayed to the mod for manual completion", { timeout: 30000 }, async () => {
+  const username = "Steve";
+  const playerState = {
+    uuid: "123e4567-e89b-12d3-a456-426614174000",
+    username,
+    serverAddress: "mc.example.net:25565",
+    dimension: "minecraft:overworld",
+    x: 100, y: 64, z: 200, yaw: 90, pitch: 0,
+    health: 20, foodLevel: 20, gameMode: "survival",
+  };
+  const { backend, base, call, sessionId } = await setupBackendSession(
+    { host: "mc.example.net", port: 25565 }, playerState,
+  );
+  const clients = [];
+  const worker = createWorker(workerConfig(base), {
+    createClient: () => {
+      const c = new FakeClient({ uuid: offlineUuid(username), username });
+      clients.push(c);
+      return c;
+    },
+  });
+  try {
+    await worker.pollOnce();
+    assert.equal(clients.length, 1);
+    clients[0].emit("disconnect", {
+      reason: JSON.stringify({ text: "Hey Steve, we need to verify your connection. Please access https://v4g.to/abc123 and complete the verification process. ID# 1a2c7c20e7d7996b" }),
+    });
+
+    const got = await waitFor(async () => {
+      const r = await call("GET", `/api/v1/sessions/${sessionId}/handoff/auth_code?clientId=desktop-1`);
+      return r.json.pending ? r : null;
+    });
+    assert.equal(got.json.verificationUri, "https://v4g.to/abc123");
+    assert.equal(got.json.verificationUriComplete, "https://v4g.to/abc123");
+    assert.equal(got.json.userCode, "1A2C7C20E7D7996B");
+  } finally {
+    await worker.stop();
+    backend.server.close();
+  }
+});

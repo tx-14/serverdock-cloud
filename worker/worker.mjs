@@ -923,6 +923,40 @@ export function createWorker(config, deps = {}) {
       if (!alive()) return;
       const reasonText = String(message?.reason ?? message ?? "");
       log("LOGIN_DISCONNECT", { reason: sanitizeForLog(reasonText.slice(0, 400)), generation, state: client.state });
+      // Server web-verification challenge (Pika anti-bot): the server demands
+      // a browser check before this connection may join. Relay the URL to the
+      // mod so the USER completes it in their own browser (never bypassed),
+      // then retry slowly instead of hammering into a rate limit.
+      const verifyUrl = reasonText.match(/https:\/\/[A-Za-z0-9\-._~:\/?#[\]@!$&'()*+,;=%]+/)?.[0];
+      if (w.sessionId && w.needsVerification && !w.positionResolved && verifyUrl &&
+          /verify your connection|complete the verification/i.test(reasonText)) {
+        w.verificationChallenges = (w.verificationChallenges || 0) + 1;
+        const challengeId = (reasonText.match(/ID#\s*([0-9a-fA-F]{8,32})/)?.[1] || "PIKAVERIFY").toUpperCase();
+        log("SERVER_VERIFICATION_REQUIRED", { url: verifyUrl, challengeId, attempt: w.verificationChallenges, generation });
+        if (w.verificationChallenges > 4) {
+          void failHandoff("server_verification_persistent", { verification: verificationPayload(false, "server_verification_persistent") });
+          return;
+        }
+        w.handoffDeadline = Math.max(w.handoffDeadline, now() + 300000);
+        w.reconnectAttempt = Math.max(w.reconnectAttempt, 6);
+        void (async () => {
+          try {
+            await backendRequest("POST", `/api/v1/sessions/${w.sessionId}/handoff/auth_code`, workerBody({
+              verificationUri: verifyUrl, verificationUriComplete: verifyUrl,
+              userCode: challengeId, expiresInSeconds: 900,
+            }));
+          } catch (e) { log("SERVER_VERIFICATION_RELAY_FAILED", { error: e.message }); }
+        })();
+        return;
+      }
+      // Login rate-limited by the server after repeated attempts: stop this
+      // handoff honestly instead of digging the hole deeper.
+      if (w.sessionId && w.needsVerification && !w.positionResolved &&
+          /too many connections/i.test(reasonText)) {
+        log("SERVER_RATE_LIMITED", { generation });
+        void failHandoff("login_rate_limited", { verification: verificationPayload(false, "login_rate_limited") });
+        return;
+      }
       // Duplicate-login rejection (Pika/Velocity style): the server keeps the
       // local connection and refuses this one. Ask the mod to disconnect
       // itself, wait for its signal, then retry after a growing delay — the
@@ -1020,6 +1054,7 @@ export function createWorker(config, deps = {}) {
     w.waitingForLocalDisconnect = false;
     w.sequentialAttempts = 0;
     w.sequentialRetryAt = 0;
+    w.verificationChallenges = 0;
     w.positionResolved = false;
     w.positionVerified = false;
     w.correctionAttempted = false;
